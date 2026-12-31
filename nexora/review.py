@@ -1,11 +1,13 @@
 """Serve the NexoRA review demo on the local machine."""
 
+from argparse import ArgumentParser
 from html import escape
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
 from nexora.demo import SCENARIOS, DemoResult, run_demo
 from nexora.migration import DEMO_RECORDS, LEGACY_TRANSACTIONS, Discrepancy
+from nexora.ollama import MODEL, ask_ollama
 
 
 def difference_table(issues: list[Discrepancy]) -> str:
@@ -21,7 +23,7 @@ def difference_table(issues: list[Discrepancy]) -> str:
     )
 
 
-def render_page(scenario: str = "clean", result: DemoResult | None = None) -> str:
+def render_page(scenario: str = "clean", result: DemoResult | None = None, ai_enabled: bool = False) -> str:
     options = "".join(
         f'<option value="{key}"{" selected" if key == scenario else ""}>{label}</option>'
         for key, label in SCENARIOS.items()
@@ -39,7 +41,11 @@ def render_page(scenario: str = "clean", result: DemoResult | None = None) -> st
             findings += "<h3>Differences on initial load</h3>" + difference_table(result.initial)
         if result.investigation is not None:
             investigation = result.investigation
-            findings += f"<h3>AI investigation</h3><p>{escape(investigation.explanation)}</p><ol>"
+            citations = ", ".join(str(step) for step in investigation.evidence_steps)
+            findings += (
+                f"<h3>AI investigation</h3><p>{escape(investigation.explanation)}</p>"
+                f"<p>Evidence steps cited: {citations}</p><ol>"
+            )
             findings += "".join(
                 f"<li>{escape(step.call.name)}: {escape(str(step.data))}</li>"
                 for step in investigation.trace
@@ -80,7 +86,7 @@ def render_page(scenario: str = "clean", result: DemoResult | None = None) -> st
 <body>
 <main>
   <h1>NexoRA migration review</h1>
-  <p>HBFDI Bank demo using fictional records.</p>
+  <p>HBFDI Bank demo using fictional records.{' Recovery model: ' + MODEL + '.' if ai_enabled else ''}</p>
   <form action="/run" method="post">
     <label for="scenario">Demo scenario</label>
     <select name="scenario" id="scenario">{options}</select>
@@ -100,16 +106,19 @@ def render_page(scenario: str = "clean", result: DemoResult | None = None) -> st
 
 
 class ReviewHandler(BaseHTTPRequestHandler):
+    ai_enabled = False
+
     def do_GET(self) -> None:
         if self.path == "/":
-            self.send_page(render_page())
+            self.send_page(render_page(ai_enabled=self.ai_enabled))
         else:
             self.send_error(404)
 
     def do_POST(self) -> None:
+        investigator = ask_ollama if self.ai_enabled else None
         if self.path == "/retry":
             scenario = "missing-account"
-            result = run_demo(scenario, approve_retry=True)
+            result = run_demo(scenario, approve_retry=True, investigator=investigator)
         elif self.path == "/run":
             length = self.headers.get("Content-Length", "")
             if not length.isascii() or not length.isdecimal() or len(length) > 4 or int(length) > 1024:
@@ -120,11 +129,11 @@ class ReviewHandler(BaseHTTPRequestHandler):
             if scenario not in SCENARIOS:
                 self.send_error(400, "Select a demo scenario")
                 return
-            result = run_demo(scenario)
+            result = run_demo(scenario, investigator=investigator)
         else:
             self.send_error(404)
             return
-        self.send_page(render_page(scenario, result))
+        self.send_page(render_page(scenario, result, self.ai_enabled))
 
     def send_page(self, page: str) -> None:
         body = page.encode("utf-8")
@@ -136,7 +145,10 @@ class ReviewHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    with HTTPServer(("127.0.0.1", 8000), ReviewHandler) as server:
+    parser = ArgumentParser(description="Serve the local NexoRA review page.")
+    parser.add_argument("--ai", action="store_true", help=f"Investigate with local Ollama model {MODEL}.")
+    ReviewHandler.ai_enabled = parser.parse_args().ai
+    with ThreadingHTTPServer(("127.0.0.1", 8000), ReviewHandler) as server:
         print("NexoRA review page at http://127.0.0.1:8000", flush=True)
         try:
             server.serve_forever()
