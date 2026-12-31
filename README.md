@@ -8,7 +8,9 @@ A withdrawal may appear in the legacy system as `300` rupees with a separate `DE
 
 ![Banking migration examples covering transaction direction, money units, account types, date formats, and load order](assets/problem.png)
 
-The diagram illustrates several conversion problems. The current demo implements the amount and direction conversion. Account-type and date conversions are planned.
+The demo converts legacy transaction amounts and directions into signed paise and maps account codes `SAV` and `CUR` to `SAVINGS` and `CURRENT`. It converts customer birth dates using the declared legacy format `DD/MM/YYYY`, so `12/05/1995` becomes `1995-05-12`. Reconciliation checks the converted type and date. Unknown account codes and invalid dates stop conversion for review.
+
+The source reader returns unconverted records and the source date format. Each migration reads one snapshot, converts it to the expected staging records, and uses that result for reconciliation and any approved retry. The current reader supplies mock data. A future MySQL reader can supply the same input without changing the conversion rules.
 
 ## Migration workflow
 
@@ -44,6 +46,19 @@ Use the project-local Python 3.12 environment at `.venv`. From the repository ro
 Open the [local review page](http://127.0.0.1:8000) and select **Clean migration**, **Wrong account owner**, or **Missing account**. In the missing-account scenario, **Approve retry in demo** replays the fixed scenario, applies the approved retry, and shows the initial and final results together. Press Ctrl+C to stop the server.
 
 ### Optional local AI
+
+The Mapping Agent runs before migration. It receives only the distinct fictional legacy account type codes and proposes a staging type or asks for review. A proposal does not write any records. To run a migration with reviewed mappings, supply one explicit approval per source code:
+
+```powershell
+& '.\.venv\Scripts\python.exe' -B -m nexora --propose-mapping
+& '.\.venv\Scripts\python.exe' -B -m nexora --approve-mapping SAV=SAVINGS --approve-mapping CUR=CURRENT
+```
+
+The regular demo uses its predefined mappings. When explicit approvals are supplied, they must cover the observed codes. The Recovery Agent remains available after reconciliation when a run is blocked.
+
+On the AI-enabled review page, choose a scenario and select **Suggest account mappings**. The proposal appears inline before the migration runs. Review or adjust the staging types, then select **Approve mappings and run**. The result shows the approved values, and any approved retry reuses them.
+
+Use **Custom mapping** to type staging values for any customer, account, or transaction field in the demo. The editor shows the legacy values and starts with the existing conversion defaults, without calling Ollama. The migration checks date and amount formats, allowed account types, unique IDs, and links between records before loading. An approved retry reuses the manual values.
 
 With Ollama running locally and `qwen3:4b` installed, add `--ai` to the command you want to use:
 

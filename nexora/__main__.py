@@ -3,8 +3,19 @@
 from argparse import ArgumentParser
 
 from nexora.demo import SCENARIOS, run_demo
-from nexora.migration import DEMO_RECORDS
-from nexora.ollama import MODEL, ask_ollama
+from nexora.mapping import source_account_codes
+from nexora.ollama import MODEL, ask_ollama, propose_account_mappings
+from nexora.source import read_demo_source
+
+
+def parse_mapping_approvals(entries: list[str]) -> dict[str, str]:
+    mapping = {}
+    for entry in entries:
+        code, separator, target = entry.partition("=")
+        if not separator or not code or not target or code in mapping:
+            raise ValueError("Use one --approve-mapping SOURCE=TARGET per source code")
+        mapping[code] = target
+    return mapping
 
 
 def main() -> int:
@@ -12,11 +23,38 @@ def main() -> int:
     parser.add_argument("--scenario", choices=SCENARIOS, default="clean")
     parser.add_argument("--approve-retry", action="store_true", help="Approve the missing-account retry.")
     parser.add_argument("--ai", action="store_true", help=f"Investigate with local Ollama model {MODEL}.")
+    mapping_options = parser.add_mutually_exclusive_group()
+    mapping_options.add_argument("--propose-mapping", action="store_true", help="Ask the Mapping Agent for a reviewable proposal without loading records.")
+    mapping_options.add_argument("--approve-mapping", action="append", metavar="SOURCE=TARGET", help="Apply one explicitly approved mapping per legacy account code.")
     args = parser.parse_args()
     if args.approve_retry and args.scenario != "missing-account":
         parser.error("--approve-retry requires --scenario missing-account")
 
-    result = run_demo(args.scenario, approve_retry=args.approve_retry, investigator=ask_ollama if args.ai else None)
+    if args.propose_mapping:
+        if args.scenario != "clean" or args.approve_retry or args.ai:
+            parser.error("--propose-mapping runs separately from the migration and recovery options")
+        try:
+            proposals = propose_account_mappings(source_account_codes(read_demo_source()))
+        except (OSError, ValueError) as error:
+            print(f"Mapping Agent unavailable: {error}")
+            return 1
+        print(f"Mapping Agent ({MODEL}) — proposals for review")
+        for proposal in proposals:
+            target = proposal.target_type or "Needs review"
+            print(f"{proposal.source_code} -> {target}: {proposal.reason}")
+        print("No migration was run. Apply reviewed rules with --approve-mapping SOURCE=TARGET.")
+        return 0
+
+    try:
+        approved = parse_mapping_approvals(args.approve_mapping) if args.approve_mapping else None
+        result = run_demo(
+            args.scenario,
+            approve_retry=args.approve_retry,
+            investigator=ask_ollama if args.ai else None,
+            approved_account_mapping=approved,
+        )
+    except ValueError as error:
+        parser.error(str(error))
     if result.initial:
         print("Cutover blocked. Reconciliation found differences.")
         for issue in result.initial:
@@ -41,9 +79,9 @@ def main() -> int:
         return 1
 
     print(
-        f"Reconciliation passed for {len(DEMO_RECORDS.customers)} customers, "
-        f"{len(DEMO_RECORDS.accounts)} accounts, and "
-        f"{len(DEMO_RECORDS.transactions)} transactions."
+        f"Reconciliation passed for {len(result.expected.customers)} customers, "
+        f"{len(result.expected.accounts)} accounts, and "
+        f"{len(result.expected.transactions)} transactions."
     )
     return 0
 

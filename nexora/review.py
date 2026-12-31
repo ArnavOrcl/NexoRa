@@ -9,8 +9,11 @@ from urllib.parse import parse_qs
 
 from nexora.demo import SCENARIOS, DemoResult, run_demo
 from nexora.investigation import Investigation, ToolResult
-from nexora.migration import DEMO_RECORDS, LEGACY_TRANSACTIONS, Discrepancy
-from nexora.ollama import MODEL, ask_ollama
+from nexora.manual import build_manual_records, legacy_value, staged_fields
+from nexora.mapping import ACCOUNT_TYPES, MappingProposal, source_account_codes, validate_approved_mappings
+from nexora.migration import Discrepancy, convert_transaction
+from nexora.ollama import MODEL, ask_ollama, propose_account_mappings
+from nexora.source import read_demo_source
 
 STATIC_FILES = {
     "/review.css": (Path(__file__).with_name("review.css"), "text/css; charset=utf-8"),
@@ -59,6 +62,84 @@ def display_value(value: str | int | None) -> str:
     return str(value)
 
 
+def staging_table(
+    title: str, columns: tuple[str, ...], result: DemoResult, *, expanded: bool = False
+) -> str:
+    table = title.lower()
+    rows = getattr(result.staged, table)
+    headings = "".join(f'<th scope="col">{escape(column)}</th>' for column in columns)
+    body = "".join(
+        f'<tr><th scope="row"><code>{escape(str(row[0]))}</code></th>'
+        + "".join(f'<td>{escape(f"{value:,}" if isinstance(value, int) else value)}</td>' for value in row[1:])
+        + '</tr>'
+        for row in rows
+    )
+    if not rows:
+        body = f'<tr><td colspan="{len(columns)}">No staged rows.</td></tr>'
+    return (
+        f'<details class="staging-table"{" open" if expanded else ""}>'
+        f'<summary><strong>{escape(title)}</strong><span>{len(rows)} {"row" if len(rows) == 1 else "rows"}</span></summary>'
+        '<label class="compare-toggle"><input type="checkbox" role="switch" '
+        f'aria-label="Compare {escape(table)} with old" aria-controls="{table}-comparison"> '
+        'Compare with old</label>'
+        f'<div class="table-scroll staging-current"><table aria-label="Staged {escape(table)}">'
+        f'<thead><tr>{headings}</tr></thead><tbody>{body}</tbody></table></div>'
+        f'{staging_comparison(table, result)}</details>'
+    )
+
+
+def staging_comparison(table: str, result: DemoResult) -> str:
+    legacy_rows = getattr(result.source, table)
+    expected_rows = getattr(result.expected, table)
+    actual_rows = {row.id: row for row in getattr(result.staged, table)}
+    rows = []
+
+    def comparison_row(record_id: str, field: str, old: str | int | None, new: str | int | None) -> None:
+        rows.append(
+            f'<tr><th scope="row"><code>{escape(record_id)}</code></th><td><code>{escape(field)}</code></td>'
+            f'<td class="compare-old">{escape(display_value(old))}</td>'
+            f'<td class="compare-new">{escape(display_value(new))}</td></tr>'
+        )
+
+    # Original and approved rows keep their order, even when a reviewer renames an ID.
+    for legacy, expected in zip(legacy_rows, expected_rows, strict=True):
+        actual = actual_rows.pop(expected.id, None)
+        for field in expected._fields:
+            comparison_row(legacy.id, field, legacy_value(legacy, field), getattr(actual, field, None))
+    for actual in actual_rows.values():
+        for field, value in actual._asdict().items():
+            comparison_row(actual.id, field, None, value)
+
+    body = "".join(rows) or '<tr><td colspan="4">No rows to compare.</td></tr>'
+    return (
+        f'<div class="table-scroll staging-compare" id="{escape(table)}-comparison">'
+        f'<table aria-label="Legacy and staged {escape(table)}"><thead><tr>'
+        '<th scope="col">Record</th><th scope="col">Attribute</th>'
+        '<th scope="col" class="compare-old">Old (legacy)</th>'
+        '<th scope="col" class="compare-new">New (staging)</th>'
+        f'</tr></thead><tbody>{body}</tbody></table></div>'
+    )
+
+
+def staging_preview(result: DemoResult | None) -> str:
+    heading = '<section class="panel staging-preview" id="staging" aria-labelledby="staging-title">'
+    heading += '<h2 id="staging-title">Staging tables</h2>'
+    if result is None:
+        return heading + '<p class="section-note">Run a demo to inspect the loaded rows.</p></section>'
+
+    stage = "after the approved retry" if result.after_retry is not None else "after the initial load"
+    return (
+        heading + f'<p class="section-note">Rows read from the in-memory SQLite database {stage}.</p>'
+        + staging_table("Customers", ("Customer ID", "Name", "Date of birth"), result)
+        + staging_table(
+            "Accounts", ("Account ID", "Customer ID", "Balance (paise)", "Account type"),
+            result, expanded=True,
+        )
+        + staging_table("Transactions", ("Transaction ID", "Account ID", "Amount (paise)"), result)
+        + '</section>'
+    )
+
+
 def evidence_detail(step: ToolResult) -> tuple[str, str]:
     if step.call.name == "reconciliation":
         issues = [Discrepancy(**item) for item in step.data["discrepancies"]]
@@ -104,15 +185,111 @@ def investigation_report(investigation: Investigation) -> str:
     )
 
 
-def result_action(result: DemoResult) -> str:
+def mapping_inputs(mapping: dict[str, str] | None) -> str:
+    if mapping is None:
+        return ""
+    fields = '<input type="hidden" name="reviewed_mappings" value="1">'
+    return fields + "".join(
+        f'<input type="hidden" name="mapping_{escape(code)}" value="{escape(target)}">'
+        for code, target in mapping.items()
+    )
+
+
+def approved_mapping_from_form(data: dict[str, list[str]]) -> dict[str, str] | None:
+    fields = {key.removeprefix("mapping_"): values for key, values in data.items() if key.startswith("mapping_")}
+    if not fields and "reviewed_mappings" not in data:
+        return None
+    if data.get("reviewed_mappings") != ["1"] or any(len(values) != 1 for values in fields.values()):
+        raise ValueError("Approve one staging type per account code")
+    mapping = {code: values[0] for code, values in fields.items()}
+    validate_approved_mappings(mapping, read_demo_source())
+    return mapping
+
+
+def mapping_review(scenario: str, proposals: tuple[MappingProposal, ...]) -> str:
+    rows = []
+    for proposal in proposals:
+        code = escape(proposal.source_code)
+        options = '<option value="">Choose a type</option>' if proposal.target_type is None else ""
+        options += "".join(
+            f'<option{" selected" if target == proposal.target_type else ""}>{escape(target)}</option>'
+            for target in ACCOUNT_TYPES
+        )
+        selector = f'<select name="mapping_{code}" aria-label="Staging type for {code}" required>{options}</select>'
+        if proposal.target_type is None:
+            type_control = f'<span class="mapping-pending">Needs review</span>{selector}'
+        else:
+            type_control = (
+                f'<strong>{escape(proposal.target_type)}</strong>'
+                f'<details class="mapping-override"><summary>Change</summary>{selector}</details>'
+            )
+        rows.append(f'<tr><th scope="row"><code>{code}</code></th><td>{type_control}</td><td>{escape(proposal.reason)}</td></tr>')
+    return (
+        '<section class="panel mapping-review" id="mapping-review" aria-labelledby="mapping-title">'
+        '<div class="agent-heading"><h2 id="mapping-title">Mapping Agent proposal</h2>'
+        f'<span class="model-name">{escape(MODEL)}</span></div>'
+        '<p class="section-note">Review the suggested account types. Your selections will be used for this migration.</p>'
+        '<form class="mapping-form" action="/run#results" method="post">'
+        f'<input type="hidden" name="scenario" value="{escape(scenario)}">'
+        '<input type="hidden" name="reviewed_mappings" value="1">'
+        '<div class="table-scroll"><table><thead><tr><th scope="col">Legacy code</th>'
+        '<th scope="col">Staging type</th><th scope="col">Reason</th>'
+        f'</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
+        '<div class="form-actions"><button>Approve mappings and run</button>'
+        '<span class="form-progress" role="status"></span></div></form></section>'
+    )
+
+
+def custom_mapping_review(scenario: str, values: dict[str, str], error: str) -> str:
+    tables = {"customers": [], "accounts": [], "transactions": []}
+    for table, _, record_id, field, key, before, default in staged_fields(read_demo_source()):
+        current = escape(values.get(key, str(default)))
+        label = escape(f"{record_id} {field}")
+        tables[table].append(
+            f'<tr><th scope="row"><code>{escape(record_id)}</code></th><td><code>{escape(field)}</code></td>'
+            f'<td>{escape(str(before))}</td><td><input type="text" name="{key}" value="{current}" '
+            f'aria-label="{label}" required maxlength="160"></td></tr>'
+        )
+    sections = "".join(
+        f'<details class="staging-table"{" open" if table == "accounts" or error else ""}>'
+        f'<summary><strong>{table.title()}</strong></summary>'
+        '<div class="table-scroll"><table><thead><tr><th scope="col">Record</th><th scope="col">Attribute</th>'
+        f'<th scope="col">Legacy value</th><th scope="col">Your staging value</th></tr></thead><tbody>{"".join(rows)}'
+        '</tbody></table></div></details>'
+        for table, rows in tables.items()
+    )
+    alert = f'<p class="agent-message" role="alert">{escape(error)}</p>' if error else ""
+    return (
+        '<section class="panel mapping-review" id="mapping-review" aria-labelledby="mapping-title">'
+        '<h2 id="mapping-title">Custom mapping</h2>'
+        '<p class="section-note">Edit staging values directly. Use YYYY-MM-DD for dates and whole paise for amounts. '
+        'If you change a record ID, update any fields that refer to it.</p>'
+        f'{alert}<form class="mapping-form" action="/run#results" method="post">'
+        f'<input type="hidden" name="scenario" value="{escape(scenario)}">'
+        '<input type="hidden" name="manual_review" value="1">'
+        f'{sections}<div class="form-actions"><button>Apply custom values and run</button>'
+        '<span class="form-progress" role="status"></span></div></form></section>'
+    )
+
+
+def result_action(
+    result: DemoResult, approved_mapping: dict[str, str] | None = None, manual_values: dict[str, str] | None = None
+) -> str:
     if result.after_retry is not None:
         detail = difference_table(result.remaining) if result.remaining else "<p>No differences remain.</p>"
         return '<aside class="review-action retry-outcome"><h3>After approved retry</h3>' + detail + '</aside>'
     if result.recommendation is not None:
+        inputs = mapping_inputs(approved_mapping)
+        if manual_values is not None:
+            inputs += '<input type="hidden" name="manual_review" value="1">' + "".join(
+                f'<input type="hidden" name="{escape(key)}" value="{escape(value)}">'
+                for key, value in manual_values.items()
+            )
         return (
             '<aside class="review-action needs-review"><div><h3>Recommended retry</h3>'
             f'<p>{escape(result.recommendation.explanation)}</p></div>'
-            '<form class="form-actions" action="/retry#results" method="post"><button>Approve retry in demo</button>'
+            '<form class="form-actions" action="/retry#results" method="post">'
+            f'{inputs}<button>Approve retry in demo</button>'
             '<span class="form-progress" role="status"></span></form></aside>'
         )
     if result.remaining:
@@ -123,7 +300,11 @@ def result_action(result: DemoResult) -> str:
     return ""
 
 
-def render_page(scenario: str = "clean", result: DemoResult | None = None, ai_enabled: bool = False) -> str:
+def render_page(
+    scenario: str = "clean", result: DemoResult | None = None, ai_enabled: bool = False, *,
+    proposals: tuple[MappingProposal, ...] | None = None, mapping_error: str = "",
+    approved_mapping: dict[str, str] | None = None, manual_values: dict[str, str] | None = None,
+) -> str:
     options = "".join(
         f'<label class="scenario-option" for="scenario-{key}">'
         f'<input id="scenario-{key}" type="radio" name="scenario" value="{key}"'
@@ -133,20 +314,38 @@ def render_page(scenario: str = "clean", result: DemoResult | None = None, ai_en
     )
     conversions = "".join(
         f"<tr><td>{legacy.id}</td><td>{legacy.amount_rupees} rupees</td>"
-        f"<td>{legacy.direction}</td><td>{staged.amount_paise:,} paise</td></tr>"
-        for legacy, staged in zip(LEGACY_TRANSACTIONS, DEMO_RECORDS.transactions)
+        f"<td>{legacy.direction}</td><td>{convert_transaction(legacy).amount_paise:,} paise</td></tr>"
+        for legacy in read_demo_source().transactions
+    )
+    mapping_panel = ""
+    if proposals is not None:
+        mapping_panel = mapping_review(scenario, proposals)
+    elif manual_values is not None and result is None:
+        mapping_panel = custom_mapping_review(scenario, manual_values, mapping_error)
+    elif mapping_error:
+        mapping_panel = f'<p class="panel agent-message" id="mapping-review" role="alert">{escape(mapping_error)}</p>'
+    reviewing = proposals is not None or (manual_values is not None and result is None)
+    run_button = "" if reviewing else '<button>Run demo <span aria-hidden="true">↗</span></button>'
+    mapping_button = (
+        '<button class="secondary-action" formaction="/mappings#mapping-review">Suggest account mappings</button>'
+        if ai_enabled else ""
     )
     findings = ""
     if result is not None:
         status = "Cutover blocked" if result.remaining else "Reconciliation passed"
         status_class = "blocked" if result.remaining else "passed"
-        action = result_action(result)
+        action = result_action(result, approved_mapping, manual_values)
         findings = (
             '<section class="results panel" id="results" aria-label="Results">'
             '<div class="results-heading"><div><p class="context">Migration result</p>'
             f'<h2>{escape(SCENARIOS[scenario])}</h2></div><span class="run-state {status_class}">{status}</span></div>'
             f'{action}<div class="result-evidence">'
         )
+        if approved_mapping is not None:
+            summary = ", ".join(f"{code} → {target}" for code, target in approved_mapping.items())
+            findings += f'<p class="section-note"><strong>Approved account mappings</strong> {escape(summary)}</p>'
+        if manual_values is not None:
+            findings += '<p class="section-note">This run used your custom staging values.</p>'
         if result.initial:
             count = len(result.initial)
             findings += (
@@ -154,6 +353,8 @@ def render_page(scenario: str = "clean", result: DemoResult | None = None, ai_en
                 f'<span>{count} {"difference" if count == 1 else "differences"}</span></div>'
                 + difference_table(result.initial)
             )
+        elif manual_values is not None:
+            findings += "<p>All staged records match your custom values.</p>"
         else:
             findings += "<p>All staged customers, accounts, and transactions match the source.</p>"
         if result.investigation is not None:
@@ -176,6 +377,7 @@ def render_page(scenario: str = "clean", result: DemoResult | None = None, ai_en
   <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">N</span>NexoRA</a>
   <nav aria-label="Workspace">
     <a href="#review">Migration review</a>
+    <a href="#staging">Staging tables</a>
     <a href="#conversions">Conversion rules</a>
   </nav>
   <p class="engine">{'Local AI · ' + escape(MODEL) if ai_enabled else 'Rules mode'}</p>
@@ -190,16 +392,22 @@ def render_page(scenario: str = "clean", result: DemoResult | None = None, ai_en
       <form class="scenario-form panel" id="scenario-form" action="/run#results" method="post">
         <fieldset><legend>Choose a scenario</legend>{options}</fieldset>
         <div class="form-actions">
-          <button>Run demo <span aria-hidden="true">↗</span></button>
+          {run_button}{mapping_button}
+          <button class="secondary-action" formaction="/custom-mappings#mapping-review">Custom mapping</button>
           <span class="form-progress" role="status"></span>
         </div>
       </form>
       <section class="pipeline" aria-labelledby="pipeline-title">
-        <h2 id="pipeline-title">What the demo checks</h2>
-        <ol class="pipeline-overview">
+        <h2 id="pipeline-title">Agent orchestration</h2>
+        <ol class="pipeline-overview"{" hidden" if proposals is not None else ""}>
           <li><span class="task-icon" aria-hidden="true">⇩</span><div><strong>Load</strong><p>Stage customers, accounts, and transactions in order.</p></div></li>
           <li><span class="task-icon" aria-hidden="true">≡</span><div><strong>Reconcile</strong><p>Check staged records and account ownership against the source.</p></div></li>
           <li><span class="task-icon" aria-hidden="true">✓</span><div><strong>Review</strong><p>Inspect discrepancies, approve an eligible retry, and recheck the load.</p></div></li>
+        </ol>
+        <ol class="mapping-workflow"{" hidden" if proposals is None else ""}>
+          <li data-stage="inspect-mappings"{" data-done" if proposals is not None else ""}><span class="task-icon" aria-hidden="true">≡</span><div><strong>Read legacy codes</strong><p>Source reader</p></div></li>
+          <li data-stage="propose-mappings"{" data-done" if proposals is not None else ""}><span class="task-icon" aria-hidden="true">◇</span><div><strong>Propose mappings</strong><p>Mapping Agent · {escape(MODEL)}</p></div></li>
+          <li data-stage="review-mappings"{" hidden" if proposals is None else " data-awaiting"}><span class="task-icon" aria-hidden="true">✓</span><div><strong>Await reviewer approval</strong><p>Review the proposed staging types.</p></div></li>
         </ol>
         <ol class="live-workflow" hidden>
           <li data-stage="load"><span class="task-icon" aria-hidden="true">⇩</span><div><strong>Load records</strong><p>Migration engine</p></div></li>
@@ -212,7 +420,9 @@ def render_page(scenario: str = "clean", result: DemoResult | None = None, ai_en
       </section>
     </div>
   <div class="review-content">
+  {mapping_panel}
   {findings}
+  {staging_preview(result)}
   <section class="panel" id="conversions" aria-label="Transaction conversion rules">
     <h2>Transaction conversion preview</h2>
     <p class="section-note">Legacy rupees become signed paise in staging. Debits are negative and credits are positive.</p>
@@ -225,31 +435,53 @@ def render_page(scenario: str = "clean", result: DemoResult | None = None, ai_en
 </main>
 </div>
 <script>
+  window.addEventListener('pageshow', event => {{
+    if (!event.persisted) return;
+    document.querySelectorAll('form[data-submitting]').forEach(form => {{
+      delete form.dataset.submitting;
+      form.querySelector('.form-progress').textContent = '';
+    }});
+  }});
   document.addEventListener('submit', async event => {{
     const form = event.target;
     if (!form.matches('form[method="post"]') || !window.TextDecoderStream) return;
+    const action = new URL(event.submitter?.getAttribute('formaction') || form.action, document.baseURI);
+    if (action.pathname === '/custom-mappings') {{
+      form.querySelector('.form-progress').textContent = 'Opening custom mapping…';
+      form.dataset.submitting = 'true';
+      return;
+    }}
     event.preventDefault();
     if (document.querySelector('form[data-submitting]')) return;
     const progress = form.querySelector('.form-progress');
     const pipeline = document.querySelector('.pipeline');
-    const title = pipeline.querySelector('h2');
     const overview = pipeline.querySelector('.pipeline-overview');
-    const workflow = pipeline.querySelector('.live-workflow');
+    const mappingWorkflow = pipeline.querySelector('.mapping-workflow');
+    const migrationWorkflow = pipeline.querySelector('.live-workflow');
     const status = pipeline.querySelector('.workflow-status');
     let active;
-    workflow.querySelectorAll('[data-done]').forEach(step => delete step.dataset.done);
+    const isRetry = action.pathname === '/retry';
+    const isMapping = action.pathname === '/mappings';
+    const workflow = isMapping ? mappingWorkflow : migrationWorkflow;
+    workflow.querySelectorAll('[data-done], [aria-current]').forEach(step => {{
+      delete step.dataset.done;
+      step.removeAttribute('aria-current');
+    }});
     form.dataset.submitting = 'true';
-    progress.textContent = form.id === 'scenario-form' ? 'Running migration and checks…' : 'Retrying and rechecking…';
-    title.textContent = 'Live migration workflow';
+    const progressText = isMapping ? 'Asking the Mapping Agent…'
+      : isRetry ? 'Retrying and rechecking…' : 'Running migration and checks…';
+    progress.textContent = progressText;
     overview.hidden = true;
-    workflow.hidden = false;
-    status.textContent = 'Waiting for the migration to start…';
-    if (form.id !== 'scenario-form') {{
+    mappingWorkflow.hidden = !isMapping;
+    migrationWorkflow.hidden = isMapping;
+    mappingWorkflow.querySelector('[data-stage="review-mappings"]').hidden = true;
+    status.textContent = progressText;
+    if (isRetry) {{
       workflow.querySelectorAll('[data-stage="retry"], [data-stage="recheck"]').forEach(step => step.hidden = false);
       pipeline.scrollIntoView({{block: 'nearest'}});
     }}
     try {{
-      const response = await fetch(form.action, {{
+      const response = await fetch(action, {{
         method: 'POST',
         headers: {{Accept: 'application/x-ndjson'}},
         body: new URLSearchParams(new FormData(form)),
@@ -267,6 +499,7 @@ def render_page(scenario: str = "clean", result: DemoResult | None = None, ai_en
           const update = JSON.parse(line);
           if (update.stage) {{
             const step = workflow.querySelector('[data-stage="' + update.stage + '"]');
+            if (!step) continue;
             if (active) {{
               active.removeAttribute('aria-current');
               active.dataset.done = '';
@@ -278,7 +511,7 @@ def render_page(scenario: str = "clean", result: DemoResult | None = None, ai_en
           if (update.html) {{
             const next = new DOMParser().parseFromString(update.html, 'text/html');
             document.querySelector('.workspace').replaceWith(next.querySelector('.workspace'));
-            document.getElementById('results').scrollIntoView();
+            (document.getElementById('results') || document.getElementById('mapping-review'))?.scrollIntoView();
             return;
           }}
         }}
@@ -286,7 +519,8 @@ def render_page(scenario: str = "clean", result: DemoResult | None = None, ai_en
       throw new Error('Run ended without a result');
     }} catch {{
       if (active) active.removeAttribute('aria-current');
-      status.textContent = 'The run did not return a result. Submit again to retry.';
+      status.textContent = isMapping ? 'No mapping proposal was returned. Try again.'
+        : 'The run did not return a result. Submit again to retry.';
     }} finally {{
       delete form.dataset.submitting;
       progress.textContent = '';
@@ -313,45 +547,117 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self) -> None:
-        investigator = ask_ollama if self.ai_enabled else None
-        approve_retry = self.path == "/retry"
-        if approve_retry:
-            scenario = "missing-account"
-        elif self.path == "/run":
-            length = self.headers.get("Content-Length", "")
-            if not length.isascii() or not length.isdecimal() or len(length) > 4 or int(length) > 1024:
-                self.send_error(400, "Invalid form length")
-                return
-            data = parse_qs(self.rfile.read(int(length)).decode("utf-8", errors="replace"))
-            scenario = data.get("scenario", [""])[0]
-            if scenario not in SCENARIOS:
-                self.send_error(400, "Select a demo scenario")
-                return
-        else:
+        if self.path not in ("/run", "/retry", "/mappings", "/custom-mappings"):
             self.send_error(404)
             return
-        if self.headers.get("Accept") != "application/x-ndjson":
-            result = run_demo(scenario, approve_retry=approve_retry, investigator=investigator)
-            self.send_page(render_page(scenario, result, self.ai_enabled))
+
+        investigator = ask_ollama if self.ai_enabled else None
+        approve_retry = self.path == "/retry"
+        length = self.headers.get("Content-Length", "0")
+        if not length.isascii() or not length.isdecimal() or len(length) > 5 or int(length) > 65536:
+            self.send_error(400, "Invalid form length")
+            return
+        data = parse_qs(self.rfile.read(int(length)).decode("utf-8", errors="replace"), keep_blank_values=True)
+        scenario = "missing-account" if approve_retry else data.get("scenario", [""])[0]
+        if scenario not in SCENARIOS:
+            self.send_error(400, "Select a demo scenario")
             return
 
+        if self.path == "/custom-mappings":
+            self.send_page(render_page(scenario, ai_enabled=self.ai_enabled, manual_values={}))
+            return
+
+        if self.path == "/mappings":
+            if not self.ai_enabled:
+                self.send_error(403, "Start the review page with --ai to use the Mapping Agent")
+                return
+            self.send_mapping_proposal(scenario, streaming=self.headers.get("Accept") == "application/x-ndjson")
+            return
+
+        try:
+            approved_mapping = approved_mapping_from_form(data)
+        except ValueError as error:
+            self.send_error(400, str(error))
+            return
+
+        streaming = self.headers.get("Accept") == "application/x-ndjson"
+        manual_values = None
+        if any(key.startswith("manual_") for key in data):
+            fields = {key: values for key, values in data.items() if key.startswith("manual_") and key != "manual_review"}
+            manual_values = {key: values[0] for key, values in fields.items()}
+            try:
+                if data.get("manual_review") != ["1"] or any(len(values) != 1 for values in fields.values()):
+                    raise ValueError("Enter one value for each staging field.")
+                if approved_mapping is not None:
+                    raise ValueError("Choose custom values or account mapping approval for this run.")
+                build_manual_records(read_demo_source(), manual_values)
+            except ValueError as error:
+                page = render_page(
+                    scenario, ai_enabled=self.ai_enabled, manual_values=manual_values, mapping_error=str(error)
+                )
+                if streaming:
+                    self.send_body((dumps({"html": page}) + "\n").encode("utf-8"), "application/x-ndjson; charset=utf-8")
+                else:
+                    self.send_page(page)
+                return
+            investigator = None
+
+        if not streaming:
+            result = run_demo(
+                scenario, approve_retry=approve_retry, investigator=investigator,
+                approved_account_mapping=approved_mapping, manual_values=manual_values,
+            )
+            self.send_page(render_page(
+                scenario, result, self.ai_enabled, approved_mapping=approved_mapping, manual_values=manual_values
+            ))
+            return
+
+        try:
+            self.start_stream()
+            result = run_demo(
+                scenario, approve_retry=approve_retry, investigator=investigator,
+                approved_account_mapping=approved_mapping, manual_values=manual_values,
+                on_stage=lambda stage: self.send_update(stage=stage),
+            )
+            self.send_update(html=render_page(
+                scenario, result, self.ai_enabled, approved_mapping=approved_mapping, manual_values=manual_values
+            ))
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    def send_mapping_proposal(self, scenario: str, *, streaming: bool) -> None:
+        try:
+            if streaming:
+                self.start_stream()
+                self.send_update(stage="inspect-mappings")
+            codes = source_account_codes(read_demo_source())
+            if streaming:
+                self.send_update(stage="propose-mappings")
+            try:
+                proposals = propose_account_mappings(codes)
+            except (OSError, ValueError):
+                page = render_page(
+                    scenario, ai_enabled=True,
+                    mapping_error="The Mapping Agent could not return a proposal. Check that Ollama is running and try again.",
+                )
+            else:
+                page = render_page(scenario, ai_enabled=True, proposals=proposals)
+            if streaming:
+                self.send_update(html=page)
+            else:
+                self.send_page(page)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    def start_stream(self) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
 
-        def send_update(**update: str) -> None:
-            self.wfile.write((dumps(update) + "\n").encode("utf-8"))
-            self.wfile.flush()
-
-        try:
-            result = run_demo(
-                scenario, approve_retry=approve_retry, investigator=investigator,
-                on_stage=lambda stage: send_update(stage=stage),
-            )
-            send_update(html=render_page(scenario, result, self.ai_enabled))
-        except (BrokenPipeError, ConnectionResetError):
-            return
+    def send_update(self, **update: str) -> None:
+        self.wfile.write((dumps(update) + "\n").encode("utf-8"))
+        self.wfile.flush()
 
     def send_page(self, page: str) -> None:
         self.send_body(page.encode("utf-8"), "text/html; charset=utf-8")

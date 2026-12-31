@@ -4,18 +4,25 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime
 from typing import NamedTuple
+
+from nexora.source import LegacyAccount, LegacyCustomer, LegacyRecords, LegacyTransaction
+
+DEFAULT_ACCOUNT_MAPPING = {"SAV": "SAVINGS", "CUR": "CURRENT"}
 
 
 class Customer(NamedTuple):
     id: str
     name: str
+    date_of_birth: str
 
 
 class Account(NamedTuple):
     id: str
     customer_id: str
     balance_paise: int
+    account_type: str
 
 
 class Transaction(NamedTuple):
@@ -24,11 +31,28 @@ class Transaction(NamedTuple):
     amount_paise: int
 
 
-class LegacyTransaction(NamedTuple):
-    id: str
-    account_id: str
-    amount_rupees: int
-    direction: str
+def convert_customer(source: LegacyCustomer, *, source_date_format: str) -> Customer:
+    """Convert a legacy date using an explicitly supplied source convention."""
+    pattern = {"DD/MM/YYYY": "%d/%m/%Y", "MM/DD/YYYY": "%m/%d/%Y"}.get(source_date_format)
+    if pattern is None:
+        raise ValueError(f"Unsupported legacy date format: {source_date_format!r}")
+    try:
+        birth_date = datetime.strptime(source.date_of_birth, pattern).date()
+    except ValueError as error:
+        raise ValueError(
+            f"Invalid birth date for customer {source.id}: expected {source_date_format}"
+        ) from error
+    if birth_date.strftime(pattern) != source.date_of_birth:
+        raise ValueError(f"Invalid birth date for customer {source.id}: expected {source_date_format}")
+    return Customer(source.id, source.name, birth_date.isoformat())
+
+
+def convert_account(source: LegacyAccount, *, mapping: dict[str, str] | None = None) -> Account:
+    """Apply the approved mapping for legacy account type codes."""
+    account_type = (DEFAULT_ACCOUNT_MAPPING if mapping is None else mapping).get(source.type_code)
+    if account_type is None:
+        raise ValueError(f"Unknown legacy account type {source.type_code!r} for account {source.id}")
+    return Account(source.id, source.customer_id, source.balance_paise, account_type)
 
 
 def convert_transaction(source: LegacyTransaction) -> Transaction:
@@ -57,16 +81,13 @@ class Discrepancy:
     actual: str | int | None
 
 
-LEGACY_TRANSACTIONS = (
-    LegacyTransaction("T001", "A001", 300, "DEBIT"),
-    LegacyTransaction("T002", "A002", 500, "CREDIT"),
-)
-
-DEMO_RECORDS = Records(
-    customers=(Customer("C001", "Demo Customer One"), Customer("C002", "Demo Customer Two")),
-    accounts=(Account("A001", "C001", 100_000), Account("A002", "C002", 250_000)),
-    transactions=tuple(convert_transaction(row) for row in LEGACY_TRANSACTIONS),
-)
+def convert_records(source: LegacyRecords, *, account_type_mapping: dict[str, str] | None = None) -> Records:
+    """Transform the legacy snapshot into the expected staging records."""
+    return Records(
+        customers=tuple(convert_customer(row, source_date_format=source.date_format) for row in source.customers),
+        accounts=tuple(convert_account(row, mapping=account_type_mapping) for row in source.accounts),
+        transactions=tuple(convert_transaction(row) for row in source.transactions),
+    )
 
 
 def create_staging() -> sqlite3.Connection:
@@ -77,12 +98,14 @@ def create_staging() -> sqlite3.Connection:
         """
         CREATE TABLE customers (
             id TEXT NOT NULL PRIMARY KEY,
-            name TEXT NOT NULL
+            name TEXT NOT NULL,
+            date_of_birth TEXT NOT NULL
         );
         CREATE TABLE accounts (
             id TEXT NOT NULL PRIMARY KEY,
             customer_id TEXT NOT NULL REFERENCES customers(id),
-            balance_paise INTEGER NOT NULL
+            balance_paise INTEGER NOT NULL,
+            account_type TEXT NOT NULL CHECK (account_type IN ('SAVINGS', 'CURRENT'))
         );
         CREATE TABLE transactions (
             id TEXT NOT NULL PRIMARY KEY,
@@ -97,9 +120,11 @@ def create_staging() -> sqlite3.Connection:
 def load_records(database: sqlite3.Connection, records: Records) -> None:
     """Load parents first and roll back the batch on any insert error."""
     with database:
-        database.executemany("INSERT INTO customers (id, name) VALUES (?, ?)", records.customers)
         database.executemany(
-            "INSERT INTO accounts (id, customer_id, balance_paise) VALUES (?, ?, ?)",
+            "INSERT INTO customers (id, name, date_of_birth) VALUES (?, ?, ?)", records.customers
+        )
+        database.executemany(
+            "INSERT INTO accounts (id, customer_id, balance_paise, account_type) VALUES (?, ?, ?, ?)",
             records.accounts,
         )
         database.executemany(
@@ -114,10 +139,13 @@ def retry_account(database: sqlite3.Connection, source: Records, account_id: str
     transactions = [row for row in source.transactions if row.account_id == account_id]
     with database:
         database.execute(
-            "INSERT INTO accounts VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING", account
+            "INSERT INTO accounts (id, customer_id, balance_paise, account_type) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            account,
         )
         staged_account = database.execute(
-            "SELECT id, customer_id, balance_paise FROM accounts WHERE id = ?", (account_id,)
+            "SELECT id, customer_id, balance_paise, account_type FROM accounts WHERE id = ?",
+            (account_id,),
         ).fetchone()
         if staged_account != account:
             raise ValueError(f"Staged account {account_id} conflicts with the source record")
@@ -135,22 +163,33 @@ def retry_account(database: sqlite3.Connection, source: Records, account_id: str
                 raise ValueError(f"Staged transaction {transaction.id} conflicts with the source record")
 
 
+def read_staging(database: sqlite3.Connection) -> Records:
+    """Read the actual staged rows while the in-memory database is open."""
+    return Records(
+        customers=tuple(Customer(*row) for row in database.execute(
+            "SELECT id, name, date_of_birth FROM customers ORDER BY id"
+        )),
+        accounts=tuple(Account(*row) for row in database.execute(
+            "SELECT id, customer_id, balance_paise, account_type FROM accounts ORDER BY id"
+        )),
+        transactions=tuple(Transaction(*row) for row in database.execute(
+            "SELECT id, account_id, amount_paise FROM transactions ORDER BY id"
+        )),
+    )
+
+
 def reconcile(database: sqlite3.Connection, expected: Records) -> list[Discrepancy]:
     """Identify missing, unexpected, or changed records by their source IDs."""
+    actual = read_staging(database)
     tables = (
-        ("customers", Customer, expected.customers, "SELECT id, name FROM customers"),
-        ("accounts", Account, expected.accounts, "SELECT id, customer_id, balance_paise FROM accounts"),
-        (
-            "transactions",
-            Transaction,
-            expected.transactions,
-            "SELECT id, account_id, amount_paise FROM transactions",
-        ),
+        ("customers", Customer, expected.customers, actual.customers),
+        ("accounts", Account, expected.accounts, actual.accounts),
+        ("transactions", Transaction, expected.transactions, actual.transactions),
     )
     discrepancies = []
-    for table, record_type, source_rows, query in tables:
+    for table, record_type, source_rows, staged_rows in tables:
         source = {row.id: row for row in source_rows}
-        staged = {row[0]: record_type(*row) for row in database.execute(query)}
+        staged = {row.id: row for row in staged_rows}
         for record_id in sorted(source.keys() | staged.keys()):
             original = source.get(record_id)
             copied = staged.get(record_id)

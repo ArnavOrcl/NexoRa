@@ -5,6 +5,7 @@ from dataclasses import asdict
 from http.client import HTTPConnection, HTTPException
 
 from nexora.investigation import InvestigationSummary, ToolCall, ToolResult
+from nexora.mapping import ACCOUNT_TYPES, MappingProposal, validate_proposals
 
 MODEL = "qwen3:4b"
 
@@ -63,6 +64,56 @@ def ask_ollama(trace: tuple[ToolResult, ...]) -> ToolCall | InvestigationSummary
             allowed.remove("summarize")
     schemas = [actions[action] for action in allowed]
     response_schema = schemas[0] if len(schemas) == 1 else {"anyOf": schemas}
+    decision = request_ollama(INSTRUCTIONS, {"tool_results": evidence}, response_schema)
+    parsed = parse_decision(decision, trace)
+    action = parsed.name if isinstance(parsed, ToolCall) else "summarize"
+    if action not in allowed:
+        raise ValueError("Ollama selected an action that was unavailable at this step")
+    if (
+        isinstance(parsed, ToolCall)
+        and parsed.name == "source_relationships"
+        and parsed.account_id not in affected_accounts
+    ):
+        raise ValueError("Ollama requested an account without a reconciliation discrepancy")
+    return parsed
+
+
+def propose_account_mappings(codes: tuple[str, ...]) -> tuple[MappingProposal, ...]:
+    if not codes:
+        return ()
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "proposals": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "source_code": {"type": "string", "enum": list(codes)},
+                        "target_type": {"enum": [*ACCOUNT_TYPES, None]},
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["source_code", "target_type", "reason"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["proposals"],
+        "additionalProperties": False,
+    }
+    instructions = (
+        "You are a mapping analyst reviewing fictional legacy account type codes. "
+        "Propose one target per observed code. SAVINGS is a savings deposit account, "
+        "and CURRENT is a current or checking account. Explain the clue in the code briefly. "
+        "If a code is unclear, use null as its target and say what a reviewer should confirm. "
+        "Do not treat a proposal as approved. Use the output schema. "
+    )
+    result = request_ollama(instructions, {"observed_account_codes": codes}, schema)
+    return validate_proposals(result, codes)
+
+
+def request_ollama(instructions: str, data: dict, response_schema: dict) -> object:
     request = {
         "model": MODEL,
         "stream": False,
@@ -70,8 +121,8 @@ def ask_ollama(trace: tuple[ToolResult, ...]) -> ToolCall | InvestigationSummary
         "format": response_schema,
         "options": {"temperature": 0, "num_predict": 256},
         "messages": [
-            {"role": "system", "content": INSTRUCTIONS + json.dumps(response_schema)},
-            {"role": "user", "content": json.dumps({"tool_results": evidence})},
+            {"role": "system", "content": instructions + json.dumps(response_schema)},
+            {"role": "user", "content": json.dumps(data)},
         ],
     }
     connection = HTTPConnection("127.0.0.1", 11434, timeout=30)
@@ -90,20 +141,9 @@ def ask_ollama(trace: tuple[ToolResult, ...]) -> ToolCall | InvestigationSummary
         raise ValueError("Ollama response exceeded the size limit")
     try:
         payload = json.loads(body)
-        decision = json.loads(payload["message"]["content"])
+        return json.loads(payload["message"]["content"])
     except (KeyError, TypeError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError("Ollama returned an invalid structured response") from error
-    parsed = parse_decision(decision, trace)
-    action = parsed.name if isinstance(parsed, ToolCall) else "summarize"
-    if action not in allowed:
-        raise ValueError("Ollama selected an action that was unavailable at this step")
-    if (
-        isinstance(parsed, ToolCall)
-        and parsed.name == "source_relationships"
-        and parsed.account_id not in affected_accounts
-    ):
-        raise ValueError("Ollama requested an account without a reconciliation discrepancy")
-    return parsed
 
 
 def parse_decision(decision: object, trace: tuple[ToolResult, ...]) -> ToolCall | InvestigationSummary:
