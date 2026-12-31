@@ -52,7 +52,7 @@ With Ollama running locally and `qwen3:4b` installed, add `--ai` to the command 
 & '.\.venv\Scripts\python.exe' -B -m nexora.review --ai
 ```
 
-The Ollama integration is implemented and its first live-model verification is pending. If the model is unavailable, the demo shows the reconciliation findings and any rule-based recommendation. The demo uses fictional data and requires no database credentials.
+Both live scenarios were verified with `qwen3:4b`. For the missing-account scenario, the investigation linked `A001` to `T001` and the workflow recommended an approved retry. For the wrong-owner scenario, the investigation confirmed the difference between expected customer `C001` and staged customer `C002`, and the workflow kept cutover blocked without offering a retry. If the model is unavailable, the demo shows the reconciliation findings and any rule-based recommendation. The demo uses fictional data and requires no database credentials.
 
 ### Run the investigation tests
 

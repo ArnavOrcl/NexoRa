@@ -59,8 +59,10 @@ def run_demo(
                 investigation = investigate(
                     InvestigationTools(DEMO_RECORDS, records, tuple(initial)), investigator
                 )
-            except (OSError, ValueError):
-                investigation_error = "AI investigation unavailable. The reconciliation findings are still available."
+            except OSError:
+                investigation_error = "AI investigation unavailable. Check that the local model service is running."
+            except ValueError as error:
+                investigation_error = f"AI investigation unavailable. {error}."
 
         after_retry = None
         if recommendation is not None and approve_retry:
