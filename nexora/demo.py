@@ -1,5 +1,6 @@
 """Shared demo scenarios for the command line and review page."""
 
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, replace
 
@@ -29,7 +30,11 @@ class DemoResult:
 
 
 def run_demo(
-    scenario: str, *, approve_retry: bool = False, investigator: Investigator | None = None
+    scenario: str,
+    *,
+    approve_retry: bool = False,
+    investigator: Investigator | None = None,
+    on_stage: Callable[[str], None] | None = None,
 ) -> DemoResult:
     if scenario not in SCENARIOS:
         raise ValueError(f"Unknown scenario: {scenario}")
@@ -44,17 +49,21 @@ def run_demo(
             transactions=tuple(row for row in records.transactions if row.account_id != DEMO_ACCOUNT_ID),
         )
 
+    report_stage = on_stage or (lambda stage: None)
+    report_stage("load")
     with closing(create_staging()) as staging:
         load_records(staging, records)
         if scenario == "wrong-owner":
             staging.execute(
                 "UPDATE accounts SET customer_id = ? WHERE id = ?", ("C002", DEMO_ACCOUNT_ID)
             )
+        report_stage("reconcile")
         initial = reconcile(staging, DEMO_RECORDS)
         recommendation = recommend_retry(DEMO_RECORDS, initial)
         investigation = None
         investigation_error = None
         if initial and investigator is not None:
+            report_stage("investigate")
             try:
                 investigation = investigate(
                     InvestigationTools(DEMO_RECORDS, records, tuple(initial)), investigator
@@ -66,6 +75,8 @@ def run_demo(
 
         after_retry = None
         if recommendation is not None and approve_retry:
+            report_stage("retry")
             retry_account(staging, DEMO_RECORDS, recommendation.account_id)
+            report_stage("recheck")
             after_retry = reconcile(staging, DEMO_RECORDS)
         return DemoResult(initial, recommendation, after_retry, investigation, investigation_error)

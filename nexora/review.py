@@ -3,6 +3,7 @@
 from argparse import ArgumentParser
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from json import dumps
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -31,11 +32,11 @@ def difference_table(issues: list[Discrepancy]) -> str:
         f"<tr><td>{escape(issue.table.rstrip('s').title())} <code>{escape(issue.record_id)}</code></td>"
         f"<td>{escape(FIELD_LABELS.get(issue.field, issue.field))}</td>"
         f"<td>{escape(display_value(issue.expected))}</td>"
-        f"<td>{escape(display_value(issue.actual))}</td></tr>"
+        f'<td><span class="observed-value">{escape(display_value(issue.actual))}</span></td></tr>'
         for issue in issues
     )
     return (
-        '<div class="table-scroll"><table><thead><tr><th>Record</th><th>What was checked</th>'
+        '<div class="table-scroll difference-table"><table><thead><tr><th>Record</th><th>What was checked</th>'
         f'<th>Expected</th><th>In staging</th></tr></thead><tbody>{rows}</tbody></table></div>'
     )
 
@@ -64,7 +65,10 @@ def evidence_detail(step: ToolResult) -> tuple[str, str]:
         return "Compared source and staging", difference_table(issues)
     if step.call.name == "load_report":
         accounts = ", ".join(step.data["accounts_submitted"]) or "None"
-        return "Checked which accounts were sent to staging", f"<p>Accounts sent: <strong>{escape(accounts)}</strong></p>"
+        return "Checked which accounts were sent to staging", (
+            '<dl class="account-links"><div><dt>Accounts sent</dt>'
+            f'<dd><code>{escape(accounts)}</code></dd></div></dl>'
+        )
 
     account = step.data["account"]
     if account is None:
@@ -86,14 +90,16 @@ def investigation_report(investigation: Investigation) -> str:
     for index, step in enumerate(investigation.trace, start=1):
         title, detail = evidence_detail(step)
         cited = '<span class="evidence-used">Used in finding</span>' if index in investigation.evidence_steps else ''
-        steps.append(f'<li><strong>{escape(title)}</strong>{cited}{detail}</li>')
+        steps.append(f'<li><div class="trace-step-heading"><strong>{escape(title)}</strong>{cited}</div>{detail}</li>')
 
     return (
         '<section class="agent-report" aria-labelledby="investigation-title">'
-        '<div class="agent-heading"><h3 id="investigation-title">AI recovery investigation</h3>'
+        '<div class="agent-heading"><span class="agent-icon" aria-hidden="true">🤖</span>'
+        '<h3 id="investigation-title">AI recovery investigation</h3>'
         f'<span class="model-name">{escape(MODEL)}</span></div>'
         f'<p class="agent-summary">{escape(investigation.explanation)}</p>'
-        '<details class="agent-trace"><summary>How the agent investigated</summary>'
+        '<details class="agent-trace" open><summary><span>How the agent investigated</span>'
+        f'<span class="trace-count">{len(steps)} checks</span></summary>'
         f'<ol>{"".join(steps)}</ol></details></section>'
     )
 
@@ -101,18 +107,18 @@ def investigation_report(investigation: Investigation) -> str:
 def result_action(result: DemoResult) -> str:
     if result.after_retry is not None:
         detail = difference_table(result.remaining) if result.remaining else "<p>No differences remain.</p>"
-        return '<aside class="review-action"><h3>After approved retry</h3>' + detail + '</aside>'
+        return '<aside class="review-action retry-outcome"><h3>After approved retry</h3>' + detail + '</aside>'
     if result.recommendation is not None:
         return (
-            '<aside class="review-action"><h3>Recommended retry</h3>'
-            f'<p>{escape(result.recommendation.explanation)}</p>'
-            '<form action="/retry#results" method="post"><button>Approve retry in demo</button>'
+            '<aside class="review-action needs-review"><div><h3>Recommended retry</h3>'
+            f'<p>{escape(result.recommendation.explanation)}</p></div>'
+            '<form class="form-actions" action="/retry#results" method="post"><button>Approve retry in demo</button>'
             '<span class="form-progress" role="status"></span></form></aside>'
         )
     if result.remaining:
         return (
-            '<aside class="review-action"><h3>Manual review required</h3>'
-            '<p>Review the differences before cutover. There is no automatic retry for this discrepancy.</p></aside>'
+            '<aside class="review-action needs-review"><h3>Manual review required</h3>'
+            '<p>Check the source and staging values before cutover. This discrepancy requires a manual correction.</p></aside>'
         )
     return ""
 
@@ -135,22 +141,26 @@ def render_page(scenario: str = "clean", result: DemoResult | None = None, ai_en
         status = "Cutover blocked" if result.remaining else "Reconciliation passed"
         status_class = "blocked" if result.remaining else "passed"
         action = result_action(result)
-        layout = "result-layout has-action" if action else "result-layout"
         findings = (
             '<section class="results panel" id="results" aria-label="Results">'
             '<div class="results-heading"><div><p class="context">Migration result</p>'
             f'<h2>{escape(SCENARIOS[scenario])}</h2></div><span class="run-state {status_class}">{status}</span></div>'
-            f'<div class="{layout}"><div class="result-evidence">'
+            f'{action}<div class="result-evidence">'
         )
         if result.initial:
-            findings += "<h3>Differences on initial load</h3>" + difference_table(result.initial)
+            count = len(result.initial)
+            findings += (
+                '<div class="findings-heading"><h3>Differences on initial load</h3>'
+                f'<span>{count} {"difference" if count == 1 else "differences"}</span></div>'
+                + difference_table(result.initial)
+            )
         else:
             findings += "<p>All staged customers, accounts, and transactions match the source.</p>"
         if result.investigation is not None:
             findings += investigation_report(result.investigation)
         if result.investigation_error is not None:
             findings += f'<p class="agent-message">{escape(result.investigation_error)}</p>'
-        findings += f"</div>{action}</div></section>"
+        findings += "</div></section>"
 
     return f"""<!doctype html>
 <html lang="en">
@@ -172,7 +182,7 @@ def render_page(scenario: str = "clean", result: DemoResult | None = None, ai_en
 </aside>
 <main class="workspace" id="review">
     <header class="page-header">
-      <p class="context">HBFDI Bank <span>Demo environment</span></p>
+      <p class="context"><strong class="bank-label">HBFDI Bank</strong><span>Demo environment</span></p>
       <h1 id="page-title">Migration review</h1>
       <p class="intro">Move sample bank records from legacy to staging, check what changed, and decide whether the migration is ready for cutover.</p>
     </header>
@@ -186,11 +196,19 @@ def render_page(scenario: str = "clean", result: DemoResult | None = None, ai_en
       </form>
       <section class="pipeline" aria-labelledby="pipeline-title">
         <h2 id="pipeline-title">What the demo checks</h2>
-        <ol>
-          <li><strong>Load</strong><p>Stage customers, accounts, and transactions in order.</p></li>
-          <li><strong>Reconcile</strong><p>Check staged records and account ownership against the source.</p></li>
-          <li><strong>Review</strong><p>Inspect discrepancies, approve an eligible retry, and recheck the load.</p></li>
+        <ol class="pipeline-overview">
+          <li><span class="task-icon" aria-hidden="true">⇩</span><div><strong>Load</strong><p>Stage customers, accounts, and transactions in order.</p></div></li>
+          <li><span class="task-icon" aria-hidden="true">≡</span><div><strong>Reconcile</strong><p>Check staged records and account ownership against the source.</p></div></li>
+          <li><span class="task-icon" aria-hidden="true">✓</span><div><strong>Review</strong><p>Inspect discrepancies, approve an eligible retry, and recheck the load.</p></div></li>
         </ol>
+        <ol class="live-workflow" hidden>
+          <li data-stage="load"><span class="task-icon" aria-hidden="true">⇩</span><div><strong>Load records</strong><p>Migration engine</p></div></li>
+          <li data-stage="reconcile"><span class="task-icon" aria-hidden="true">≡</span><div><strong>Reconcile staging</strong><p>Reconciliation checks</p></div></li>
+          <li data-stage="investigate"{"" if ai_enabled else " hidden"}><span class="task-icon" aria-hidden="true">🤖</span><div><strong>Investigate discrepancies</strong><p>Recovery agent · {escape(MODEL)}</p></div></li>
+          <li data-stage="retry" hidden><span class="task-icon" aria-hidden="true">↻</span><div><strong>Apply approved retry</strong><p>Migration engine</p></div></li>
+          <li data-stage="recheck" hidden><span class="task-icon" aria-hidden="true">✓</span><div><strong>Recheck staging</strong><p>Reconciliation checks</p></div></li>
+        </ol>
+        <p class="workflow-status" role="status"></p>
       </section>
     </div>
   <div class="review-content">
@@ -207,20 +225,72 @@ def render_page(scenario: str = "clean", result: DemoResult | None = None, ai_en
 </main>
 </div>
 <script>
-  document.querySelectorAll('form[method="post"]').forEach(form => {{
+  document.addEventListener('submit', async event => {{
+    const form = event.target;
+    if (!form.matches('form[method="post"]') || !window.TextDecoderStream) return;
+    event.preventDefault();
+    if (document.querySelector('form[data-submitting]')) return;
     const progress = form.querySelector('.form-progress');
-    form.addEventListener('submit', event => {{
-      if (form.dataset.submitting) {{
-        event.preventDefault();
-        return;
+    const pipeline = document.querySelector('.pipeline');
+    const title = pipeline.querySelector('h2');
+    const overview = pipeline.querySelector('.pipeline-overview');
+    const workflow = pipeline.querySelector('.live-workflow');
+    const status = pipeline.querySelector('.workflow-status');
+    let active;
+    workflow.querySelectorAll('[data-done]').forEach(step => delete step.dataset.done);
+    form.dataset.submitting = 'true';
+    progress.textContent = form.id === 'scenario-form' ? 'Running migration and checks…' : 'Retrying and rechecking…';
+    title.textContent = 'Live migration workflow';
+    overview.hidden = true;
+    workflow.hidden = false;
+    status.textContent = 'Waiting for the migration to start…';
+    if (form.id !== 'scenario-form') {{
+      workflow.querySelectorAll('[data-stage="retry"], [data-stage="recheck"]').forEach(step => step.hidden = false);
+      pipeline.scrollIntoView({{block: 'nearest'}});
+    }}
+    try {{
+      const response = await fetch(form.action, {{
+        method: 'POST',
+        headers: {{Accept: 'application/x-ndjson'}},
+        body: new URLSearchParams(new FormData(form)),
+      }});
+      if (!response.ok || !response.body) throw new Error('Run request failed');
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      let pending = '';
+      while (true) {{
+        const {{value, done}} = await reader.read();
+        if (done) break;
+        pending += value;
+        const lines = pending.split('\\n');
+        pending = lines.pop();
+        for (const line of lines) {{
+          const update = JSON.parse(line);
+          if (update.stage) {{
+            const step = workflow.querySelector('[data-stage="' + update.stage + '"]');
+            if (active) {{
+              active.removeAttribute('aria-current');
+              active.dataset.done = '';
+            }}
+            step.setAttribute('aria-current', 'step');
+            active = step;
+            status.textContent = step.querySelector('strong').textContent + ' in progress';
+          }}
+          if (update.html) {{
+            const next = new DOMParser().parseFromString(update.html, 'text/html');
+            document.querySelector('.workspace').replaceWith(next.querySelector('.workspace'));
+            document.getElementById('results').scrollIntoView();
+            return;
+          }}
+        }}
       }}
-      form.dataset.submitting = 'true';
-      progress.textContent = form.id === 'scenario-form' ? 'Running migration and checks…' : 'Retrying and rechecking…';
-    }});
-    window.addEventListener('pageshow', () => {{
+      throw new Error('Run ended without a result');
+    }} catch {{
+      if (active) active.removeAttribute('aria-current');
+      status.textContent = 'The run did not return a result. Submit again to retry.';
+    }} finally {{
       delete form.dataset.submitting;
       progress.textContent = '';
-    }});
+    }}
   }});
 </script>
 </body>
@@ -244,9 +314,9 @@ class ReviewHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         investigator = ask_ollama if self.ai_enabled else None
-        if self.path == "/retry":
+        approve_retry = self.path == "/retry"
+        if approve_retry:
             scenario = "missing-account"
-            result = run_demo(scenario, approve_retry=True, investigator=investigator)
         elif self.path == "/run":
             length = self.headers.get("Content-Length", "")
             if not length.isascii() or not length.isdecimal() or len(length) > 4 or int(length) > 1024:
@@ -257,11 +327,31 @@ class ReviewHandler(BaseHTTPRequestHandler):
             if scenario not in SCENARIOS:
                 self.send_error(400, "Select a demo scenario")
                 return
-            result = run_demo(scenario, investigator=investigator)
         else:
             self.send_error(404)
             return
-        self.send_page(render_page(scenario, result, self.ai_enabled))
+        if self.headers.get("Accept") != "application/x-ndjson":
+            result = run_demo(scenario, approve_retry=approve_retry, investigator=investigator)
+            self.send_page(render_page(scenario, result, self.ai_enabled))
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+        def send_update(**update: str) -> None:
+            self.wfile.write((dumps(update) + "\n").encode("utf-8"))
+            self.wfile.flush()
+
+        try:
+            result = run_demo(
+                scenario, approve_retry=approve_retry, investigator=investigator,
+                on_stage=lambda stage: send_update(stage=stage),
+            )
+            send_update(html=render_page(scenario, result, self.ai_enabled))
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def send_page(self, page: str) -> None:
         self.send_body(page.encode("utf-8"), "text/html; charset=utf-8")
