@@ -6,22 +6,28 @@ from json import dumps
 
 from nexora.demo import SCENARIOS
 from nexora.history import RunSummary, SavedRun
+from nexora.layout import workspace_sidebar
 from nexora.manual import COLUMN_RULES, RULE_LABELS
 
 
-def history_page(title: str, content: str) -> str:
+def history_page(title: str, content: str, *, ai_enabled: bool, detail: bool = False) -> str:
+    back = (
+        '<a href="/history">← Back to run history</a><a href="/">Dashboard</a>' if detail
+        else '<a href="/">← Back to dashboard</a>'
+    )
     return f"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{escape(title)} | NexoRA</title><link rel="stylesheet" href="/review.css">
+  <title>{escape(title)} | NexoRA</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;650;700&display=swap">
+  <link rel="stylesheet" href="/review.css">
 </head>
 <body class="history-view"><div class="app-shell">
-  <aside class="sidebar">
-    <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">N</span>NexoRA</a>
-    <nav aria-label="Workspace"><a href="/">Migration review</a><a href="/history" aria-current="page">Run history</a></nav>
-  </aside>
-  <main class="workspace"><header class="page-header"><h1>{escape(title)}</h1></header>{content}</main>
+  {workspace_sidebar(in_history=True, ai_enabled=ai_enabled)}
+  <main class="workspace">
+    <header class="page-header"><nav class="history-return" aria-label="Return links">{back}</nav><h1>{escape(title)}</h1></header>{content}
+  </main>
 </div></body></html>"""
 
 
@@ -33,7 +39,7 @@ def run_link(run_id: str) -> str:
     return f'<a href="/history/{escape(run_id)}"><code>{escape(run_id[:12])}</code></a>'
 
 
-def render_history(runs: list[RunSummary]) -> str:
+def render_history(runs: list[RunSummary], *, ai_enabled: bool = False) -> str:
     rows = "".join(
         f'<tr><td>{run_link(run.id)}</td>'
         f'<td>{escape(SCENARIOS.get(run.scenario, run.scenario))}</td>'
@@ -48,7 +54,7 @@ def render_history(runs: list[RunSummary]) -> str:
             '<div class="table-scroll history-links"><table><thead><tr><th>Run ID</th><th>Scenario</th>'
             f'<th>Result</th><th>Completed</th><th>Retry of</th></tr></thead><tbody>{rows}</tbody></table></div>'
         )
-    return history_page("Run history", '<section class="panel">' + content + '</section>')
+    return history_page("Run history", '<section class="panel">' + content + '</section>', ai_enabled=ai_enabled)
 
 
 def data_table(headers: tuple[str, ...], rows) -> str:
@@ -135,20 +141,30 @@ def staged_panel(evidence: dict) -> str:
     return "".join(parts)
 
 
-def json_panel(run: SavedRun) -> str:
-    data = asdict(run)
+def json_panel(data: object, panel: str) -> str:
+    json_id = f"history-json-{panel}"
     formatted = escape(dumps(data, indent=2, ensure_ascii=False))
     compact = escape(dumps(data, separators=(",", ":"), ensure_ascii=False))
     return (
         '<div class="history-json"><label class="compare-toggle">'
-        '<input type="checkbox" role="switch" aria-controls="saved-run-json" checked> Beautify JSON</label>'
-        '<div id="saved-run-json">'
+        f'<input type="checkbox" role="switch" aria-controls="{json_id}" checked> Beautify JSON</label>'
+        f'<div id="{json_id}">'
         f'<pre class="history-data json-formatted"><code>{formatted}</code></pre>'
         f'<pre class="history-data json-compact"><code>{compact}</code></pre></div></div>'
     )
 
 
-def render_saved_run(run: SavedRun) -> str:
+def panel_with_json(panel: str, label: str, readable: str, data: object) -> str:
+    return (
+        '<div class="history-panel-view"><label class="compare-toggle history-json-toggle">'
+        f'<input type="checkbox" role="switch" aria-label="Show JSON for {escape(label.lower())}" '
+        f'aria-controls="history-payload-{panel}"> Show JSON</label>'
+        f'<div class="history-readable">{readable}</div>'
+        f'<div class="history-payload" id="history-payload-{panel}">{json_panel(data, panel)}</div></div>'
+    )
+
+
+def render_saved_run(run: SavedRun, *, ai_enabled: bool = False) -> str:
     evidence = run.evidence
     summary = run.summary
     after_retry = evidence["after_retry"]
@@ -173,10 +189,21 @@ def render_saved_run(run: SavedRun) -> str:
     if after_retry is not None:
         results += '<h3>Reconciliation after retry</h3>' + differences(after_retry, "No differences remain.")
 
+    result_data = {
+        "status": summary.status, "initial_differences": evidence["initial_differences"],
+        "retry_approved": evidence["retry_approved"], "retry_recommendation": evidence["retry_recommendation"],
+        "retry_of": summary.retry_of, "after_retry": after_retry,
+    }
+    mapping_data = {field: evidence.get(field) for field in (
+        "mapping_mode", "approved_account_mapping", "default_account_mapping", "custom_rules", "source_date_format",
+    )}
+    agent_data = {field: evidence[field] for field in ("investigation", "investigation_error")}
     tabs = (
-        ("results", "Results", results), ("mappings", "Mapping rules", mapping_panel(evidence)),
-        ("agent", "Agent evidence", agent_panel(evidence)), ("records", "Staged records", staged_panel(evidence)),
-        ("json", "JSON", json_panel(run)),
+        ("results", "Results", panel_with_json("results", "Results", results, result_data)),
+        ("mappings", "Mapping rules", panel_with_json("mappings", "Mapping rules", mapping_panel(evidence), mapping_data)),
+        ("agent", "Agent evidence", panel_with_json("agent", "Agent evidence", agent_panel(evidence), agent_data)),
+        ("records", "Staged records", panel_with_json("records", "Staged records", staged_panel(evidence), evidence["staged"])),
+        ("json", "JSON", json_panel(asdict(run), "full-run")),
     )
     controls = "".join(
         f'<input class="staging-tab-input" id="history-tab-{key}" name="history-section" type="radio"'
@@ -191,4 +218,4 @@ def render_saved_run(run: SavedRun) -> str:
         '<section class="panel history-detail"><fieldset class="staging-switcher"><legend>Run details</legend>'
         f'<div class="staging-tabs">{controls}</div>{panels}</fieldset></section>'
     )
-    return history_page(SCENARIOS.get(summary.scenario, summary.scenario), body)
+    return history_page(SCENARIOS.get(summary.scenario, summary.scenario), body, ai_enabled=ai_enabled, detail=True)

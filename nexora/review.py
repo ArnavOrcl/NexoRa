@@ -12,6 +12,7 @@ from nexora.demo import SCENARIOS, DemoResult, run_demo
 from nexora.history import read_run, recent_runs, record_run
 from nexora.history_view import render_history, render_saved_run
 from nexora.investigation import Investigation, ToolResult
+from nexora.layout import workspace_sidebar
 from nexora.manual import COLUMN_RULES, RULE_LABELS, build_manual_records, default_manual_rules, legacy_value
 from nexora.mapping import ACCOUNT_TYPES, MappingProposal, source_account_codes, validate_approved_mappings
 from nexora.migration import Discrepancy, convert_transaction
@@ -222,29 +223,35 @@ def approved_mapping_from_form(data: dict[str, list[str]]) -> dict[str, str] | N
         return None
     if data.get("reviewed_mappings") != ["1"] or any(len(values) != 1 for values in fields.values()):
         raise ValueError("Approve one staging type per account code")
-    mapping = {code: values[0] for code, values in fields.items()}
+    mapping = {code: values[0].strip().upper() for code, values in fields.items()}
     validate_approved_mappings(mapping, read_demo_source())
     return mapping
 
 
 def mapping_review(scenario: str, proposals: tuple[MappingProposal, ...]) -> str:
     rows = []
+    allowed_types = escape(" or ".join(ACCOUNT_TYPES))
     for proposal in proposals:
         code = escape(proposal.source_code)
-        options = '<option value="">Choose a type</option>' if proposal.target_type is None else ""
-        options += "".join(
-            f'<option{" selected" if target == proposal.target_type else ""}>{escape(target)}</option>'
-            for target in ACCOUNT_TYPES
+        selected_type = escape(proposal.target_type or "")
+        custom_input = (
+            f'<label for="custom-type-{code}">Type a staging value</label>'
+            f'<input type="text" id="custom-type-{code}" name="mapping_{code}" value="{selected_type}" '
+            f'aria-describedby="type-hint-{code}" autocomplete="off" maxlength="30" required>'
+            f'<small id="type-hint-{code}">{allowed_types}</small>'
         )
-        selector = f'<select name="mapping_{code}" aria-label="Staging type for {code}" required>{options}</select>'
         if proposal.target_type is None:
-            type_control = f'<span class="mapping-pending">Needs review</span>{selector}'
+            type_control = f'<span class="mapping-pending">Needs review</span><div class="mapping-type-input">{custom_input}</div>'
         else:
             type_control = (
-                f'<strong>{escape(proposal.target_type)}</strong>'
-                f'<details class="mapping-override"><summary>Change</summary>{selector}</details>'
+                f'<strong>{selected_type}</strong>'
+                '<details class="mapping-override"><summary>Custom</summary>'
+                f'<div class="mapping-type-input">{custom_input}</div></details>'
             )
-        rows.append(f'<tr><th scope="row"><code>{code}</code></th><td>{type_control}</td><td>{escape(proposal.reason)}</td></tr>')
+        rows.append(
+            f'<tr><th scope="row"><code>{code}</code></th>'
+            f'<td class="mapping-type-column">{type_control}</td><td>{escape(proposal.reason)}</td></tr>'
+        )
     return (
         '<section class="panel mapping-review" id="mapping-review" aria-labelledby="mapping-title">'
         '<div class="agent-heading"><h2 id="mapping-title">Mapping Agent proposal</h2>'
@@ -254,7 +261,7 @@ def mapping_review(scenario: str, proposals: tuple[MappingProposal, ...]) -> str
         f'<input type="hidden" name="scenario" value="{escape(scenario)}">'
         '<input type="hidden" name="reviewed_mappings" value="1">'
         '<div class="table-scroll"><table><thead><tr><th scope="col">Legacy code</th>'
-        '<th scope="col">Staging type</th><th scope="col">Reason</th>'
+        '<th scope="col" class="mapping-type-column">Staging type</th><th scope="col">Reason</th>'
         f'</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
         '<div class="form-actions"><button>Approve mappings and run</button>'
         '<span class="form-progress" role="status"></span></div></form></section>'
@@ -416,16 +423,7 @@ def render_page(
 </head>
 <body>
 <div class="app-shell">
-<aside class="sidebar">
-  <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">N</span>NexoRA</a>
-  <nav aria-label="Workspace">
-    <a href="#review">Migration review</a>
-    <a href="#staging">Staging tables</a>
-    <a href="#conversions">Conversion rules</a>
-    <a href="/history">Run history</a>
-  </nav>
-  <p class="engine">{'Local AI · ' + escape(MODEL) if ai_enabled else 'Rules mode'}</p>
-</aside>
+{workspace_sidebar(ai_enabled=ai_enabled)}
 <main class="workspace" id="review">
     <header class="page-header">
       <p class="context"><strong class="bank-label">HBFDI Bank</strong><span>Demo environment</span></p>
@@ -530,7 +528,15 @@ def render_page(
         headers: {{Accept: 'application/x-ndjson'}},
         body: new URLSearchParams(new FormData(form)),
       }});
-      if (!response.ok || !response.body) throw new Error('Run request failed');
+      if (!response.ok) {{
+        const problem = await response.json().catch(() => null);
+        if (problem?.error) {{
+          status.textContent = problem.error;
+          return;
+        }}
+        throw new Error('Run request failed');
+      }}
+      if (!response.body) throw new Error('Run request failed');
       const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
       let pending = '';
       while (true) {{
@@ -584,13 +590,13 @@ class ReviewHandler(BaseHTTPRequestHandler):
         elif self.path == "/history" or self.path.startswith("/history/"):
             try:
                 if self.path == "/history":
-                    self.send_page(render_history(recent_runs()))
+                    self.send_page(render_history(recent_runs(), ai_enabled=self.ai_enabled))
                 else:
                     saved = read_run(self.path.removeprefix("/history/"))
                     if saved is None:
                         self.send_error(404, "Run not found")
                     else:
-                        self.send_page(render_saved_run(saved))
+                        self.send_page(render_saved_run(saved, ai_enabled=self.ai_enabled))
             except (OSError, SQLiteError):
                 self.send_error(500, "Run history is unavailable")
         elif self.path in STATIC_FILES:
@@ -633,7 +639,10 @@ class ReviewHandler(BaseHTTPRequestHandler):
         try:
             approved_mapping = approved_mapping_from_form(data)
         except ValueError as error:
-            self.send_error(400, str(error))
+            if self.headers.get("Accept") == "application/x-ndjson":
+                self.send_body(dumps({"error": str(error)}).encode("utf-8"), "application/json; charset=utf-8", status=400)
+            else:
+                self.send_error(400, str(error))
             return
 
         streaming = self.headers.get("Accept") == "application/x-ndjson"
@@ -752,8 +761,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
     def send_page(self, page: str) -> None:
         self.send_body(page.encode("utf-8"), "text/html; charset=utf-8")
 
-    def send_body(self, body: bytes, media_type: str) -> None:
-        self.send_response(200)
+    def send_body(self, body: bytes, media_type: str, *, status: int = 200) -> None:
+        self.send_response(status)
         self.send_header("Content-Type", media_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")

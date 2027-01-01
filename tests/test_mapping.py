@@ -57,6 +57,8 @@ class MappingAgentTests(unittest.TestCase):
         page = render_page("missing-account", ai_enabled=True, proposals=proposals)
         self.assertIn("Mapping Agent proposal", page)
         self.assertIn("Needs review", page)
+        self.assertIn('<summary>Custom</summary>', page)
+        self.assertIn('type="text" id="custom-type-CUR" name="mapping_CUR" value="CURRENT"', page)
         self.assertIn('name="scenario" value="missing-account"', page)
         self.assertIn("Approve mappings and run", page)
 
@@ -64,7 +66,7 @@ class MappingAgentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must be SAVINGS or CURRENT"):
             approved_mapping_from_form(data)
 
-        data["mapping_SAV"] = ["SAVINGS"]
+        data["mapping_SAV"] = [" savings "]
         approved_mapping = approved_mapping_from_form(data)
         result = run_demo("missing-account", approved_account_mapping=approved_mapping)
         result_page = render_page("missing-account", result, True, approved_mapping=approved_mapping)
