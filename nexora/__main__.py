@@ -1,8 +1,10 @@
 """Run the first NexoRA migration demo with `python -m nexora`."""
 
 from argparse import ArgumentParser
+from sqlite3 import Error as SQLiteError
 
 from nexora.demo import SCENARIOS, run_demo
+from nexora.history import record_run
 from nexora.mapping import source_account_codes
 from nexora.ollama import MODEL, ask_ollama, propose_account_mappings
 from nexora.source import read_demo_source
@@ -55,6 +57,12 @@ def main() -> int:
         )
     except ValueError as error:
         parser.error(str(error))
+    try:
+        saved = record_run(args.scenario, result, retry_approved=args.approve_retry, approved_mapping=approved)
+    except (OSError, SQLiteError):
+        print("Run history could not be saved locally.")
+    else:
+        print(f"Run ID: {saved.id}")
     if result.initial:
         print("Cutover blocked. Reconciliation found differences.")
         for issue in result.initial:

@@ -1,11 +1,10 @@
-"""Validate user-entered target values for the fictional migration demo."""
+"""Apply reviewer-defined column rules to the fictional legacy snapshot."""
 
 import re
-from datetime import date
-from collections.abc import Iterator
+from dataclasses import dataclass
 
-from nexora.mapping import ACCOUNT_TYPES
-from nexora.migration import Account, Customer, Records, Transaction, convert_records
+from nexora.mapping import validate_approved_mappings
+from nexora.migration import Account, Customer, Records, Transaction, convert_customer, convert_transaction
 from nexora.source import LegacyAccount, LegacyCustomer, LegacyRecords, LegacyTransaction
 
 
@@ -17,47 +16,114 @@ def legacy_value(legacy: LegacyCustomer | LegacyAccount | LegacyTransaction, fie
     return getattr(legacy, field)
 
 
-def staged_fields(source: LegacyRecords) -> Iterator[tuple[str, int, str, str, str, str | int, str | int]]:
-    """Yield each editable field with its raw source value and default target value."""
-    defaults = convert_records(source)
-    for table in ("customers", "accounts", "transactions"):
-        for index, (legacy, target) in enumerate(zip(getattr(source, table), getattr(defaults, table))):
-            for field, value in target._asdict().items():
-                before = legacy_value(legacy, field)
-                yield table, index, legacy.id, field, f"manual_{table}_{index}_{field}", before, value
+RULE_LABELS = {
+    "copy": "Copy as-is",
+    "prefix": "Add a prefix",
+    "trim": "Trim spaces",
+    "upper": "Uppercase",
+    "lower": "Lowercase",
+    "source-date": "Use declared date format",
+    "day-first": "Read DD/MM/YYYY",
+    "month-first": "Read MM/DD/YYYY",
+    "scale": "Multiply by a whole number",
+    "map-codes": "Map legacy codes",
+    "debit-negative": "Convert to paise, debit negative",
+    "credit-negative": "Convert to paise, credit negative",
+}
+
+
+@dataclass(frozen=True)
+class ColumnRule:
+    source: str
+    target: str
+    operations: tuple[str, ...]
+    setting_label: str = ""
+    default_setting: str = ""
+
+
+ID_RULES = ("copy", "prefix")
+COLUMN_RULES = {
+    "customers": (
+        ColumnRule("id", "id", ID_RULES, "Prefix, for example C-"),
+        ColumnRule("name", "name", ("copy", "trim", "upper", "lower")),
+        ColumnRule("date_of_birth", "date_of_birth", ("source-date", "day-first", "month-first")),
+    ),
+    "accounts": (
+        ColumnRule("id", "id", ID_RULES, "Prefix, for example A-"),
+        ColumnRule("customer_id", "customer_id", ID_RULES, "Use the customer ID prefix"),
+        ColumnRule("balance_paise", "balance_paise", ("copy", "scale"), "Multiplier, for example 100", "1"),
+        ColumnRule("type_code", "account_type", ("map-codes",), "Legacy=staging pairs", "SAV=SAVINGS, CUR=CURRENT"),
+    ),
+    "transactions": (
+        ColumnRule("id", "id", ID_RULES, "Prefix, for example T-"),
+        ColumnRule("account_id", "account_id", ID_RULES, "Use the account ID prefix"),
+        ColumnRule("amount_rupees + direction", "amount_paise", ("debit-negative", "credit-negative")),
+    ),
+}
+
+
+def default_manual_rules() -> dict[str, str]:
+    settings = {}
+    for table, columns in COLUMN_RULES.items():
+        for column in columns:
+            key = f"manual_{table}_{column.target}"
+            settings[key] = column.operations[0]
+            if column.setting_label:
+                settings[f"{key}_setting"] = column.default_setting
+    return settings
+
+
+def compile_rule(column: ColumnRule, operation: str, setting: str, source: LegacyRecords):
+    if operation not in column.operations:
+        raise ValueError(f"Choose a supported rule for {column.target}.")
+    if operation == "map-codes":
+        mapping = {}
+        for pair in setting.split(","):
+            code, separator, target = (part.strip() for part in pair.partition("="))
+            if not separator or not code or not target or code in mapping:
+                raise ValueError("Enter one account type mapping per code, for example SAV=SAVINGS, CUR=CURRENT.")
+            mapping[code] = target
+        validate_approved_mappings(mapping, source)
+        return lambda row: mapping[row.type_code]
+    if operation in ("source-date", "day-first", "month-first"):
+        date_format = {"source-date": source.date_format, "day-first": "DD/MM/YYYY", "month-first": "MM/DD/YYYY"}[operation]
+        return lambda row: convert_customer(row, source_date_format=date_format).date_of_birth
+    if operation in ("debit-negative", "credit-negative"):
+        sign = 1 if operation == "debit-negative" else -1
+        return lambda row: convert_transaction(row).amount_paise * sign
+    if operation == "scale":
+        if not re.fullmatch(r"[0-9]{1,18}", setting) or int(setting) == 0:
+            raise ValueError(f"Enter a positive whole-number multiplier for {column.target}.")
+        factor = int(setting)
+        return lambda row: getattr(row, column.source) * factor
+    if operation == "prefix":
+        if not setting or len(setting) > 80:
+            raise ValueError(f"Enter a prefix of 1 to 80 characters for {column.target}.")
+        return lambda row: setting + getattr(row, column.source)
+    if operation == "copy":
+        return lambda row: getattr(row, column.source)
+    transform = {"trim": str.strip, "upper": str.upper, "lower": str.lower}[operation]
+    return lambda row: transform(getattr(row, column.source))
 
 
 def build_manual_records(source: LegacyRecords, values: dict[str, str]) -> Records:
-    fields = tuple(staged_fields(source))
-    if values.keys() != {key for _, _, _, _, key, _, _ in fields}:
-        raise ValueError("The custom mapping must include one value for every staging field.")
+    if values.keys() != default_manual_rules().keys():
+        raise ValueError("The custom mapping must include one rule for every staging attribute.")
 
     rows = {}
-    for table, index, record_id, field, key, _, _ in fields:
-        value = values[key].strip()
-        label = f"{record_id} {field}"
-        if not value or len(value) > 160:
-            raise ValueError(f"Enter a value of 1 to 160 characters for {label}.")
-        if field in ("balance_paise", "amount_paise"):
-            if not re.fullmatch(r"-?[0-9]{1,19}", value) or not -(2**63) <= int(value) < 2**63:
-                raise ValueError(f"Enter a whole number of paise for {label}.")
-            value = int(value)
-        elif field == "date_of_birth":
-            try:
-                valid = date.fromisoformat(value).isoformat() == value
-            except ValueError:
-                valid = False
-            if not valid:
-                raise ValueError(f"Enter a valid date in YYYY-MM-DD format for {label}.")
-        elif field == "account_type" and value not in ACCOUNT_TYPES:
-            raise ValueError(f"Enter SAVINGS or CURRENT for {label}.")
-        rows.setdefault((table, index), {})[field] = value
-
-    result = Records(
-        customers=tuple(Customer(**row) for (table, _), row in rows.items() if table == "customers"),
-        accounts=tuple(Account(**row) for (table, _), row in rows.items() if table == "accounts"),
-        transactions=tuple(Transaction(**row) for (table, _), row in rows.items() if table == "transactions"),
-    )
+    for table, record_type in (("customers", Customer), ("accounts", Account), ("transactions", Transaction)):
+        rules = []
+        for column in COLUMN_RULES[table]:
+            key = f"manual_{table}_{column.target}"
+            rules.append(compile_rule(column, values[key], values.get(f"{key}_setting", ""), source))
+        rows[table] = tuple(record_type(*(apply(row) for apply in rules)) for row in getattr(source, table))
+        for row in rows[table]:
+            for field, value in row._asdict().items():
+                if isinstance(value, str) and (not value.strip() or len(value) > 160):
+                    raise ValueError(f"The rule for {table}.{field} produced an empty or oversized value.")
+                if isinstance(value, int) and not -(2**63) <= value < 2**63:
+                    raise ValueError(f"The rule for {table}.{field} produced an amount outside the staging range.")
+    result = Records(**rows)
 
     for table in ("customers", "accounts", "transactions"):
         records = getattr(result, table)

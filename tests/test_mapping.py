@@ -3,7 +3,7 @@ from dataclasses import replace
 from unittest.mock import Mock, call, patch
 
 from nexora.demo import run_demo
-from nexora.manual import build_manual_records, staged_fields
+from nexora.manual import build_manual_records, default_manual_rules
 from nexora.mapping import MappingProposal
 from nexora.ollama import propose_account_mappings
 from nexora.review import ReviewHandler, approved_mapping_from_form, render_page
@@ -72,45 +72,50 @@ class MappingAgentTests(unittest.TestCase):
         self.assertIn('type="hidden" name="mapping_SAV" value="SAVINGS"', result_page)
         self.assertIn("Approve retry in demo", result_page)
 
-    def test_custom_mapping_edits_and_retries_values_across_all_tables(self):
+    def test_custom_mapping_applies_and_retries_rules_across_all_tables(self):
         page = render_page("missing-account", manual_values={})
         self.assertIn("Custom mapping", page)
-        self.assertIn('name="manual_customers_0_name"', page)
-        self.assertIn('name="manual_accounts_0_balance_paise"', page)
-        self.assertIn('name="manual_transactions_0_amount_paise"', page)
+        self.assertIn('name="manual_customers_name"', page)
+        self.assertEqual(page.count('name="manual_accounts_balance_paise"'), 1)
+        self.assertIn('name="manual_transactions_amount_paise"', page)
+        self.assertNotIn('name="manual_accounts_0_id"', page)
         self.assertNotIn("Mapping Agent proposal", page)
 
-        values = {key: str(default) for _, _, _, _, key, _, default in staged_fields(read_demo_source())}
-        values.update({
-            "manual_customers_0_name": "Edited Customer",
-            "manual_accounts_0_id": "A123",
-            "manual_accounts_0_balance_paise": "97500",
-            "manual_transactions_0_account_id": "A123",
-            "manual_transactions_0_amount_paise": "-12300",
+        rules = default_manual_rules()
+        rules.update({
+            "manual_customers_name": "upper",
+            "manual_accounts_id": "prefix",
+            "manual_accounts_id_setting": "NEW-",
+            "manual_accounts_balance_paise": "scale",
+            "manual_accounts_balance_paise_setting": "2",
+            "manual_transactions_account_id": "prefix",
+            "manual_transactions_account_id_setting": "NEW-",
+            "manual_transactions_amount_paise": "credit-negative",
         })
-        blocked = run_demo("missing-account", manual_values=values)
-        result_page = render_page("missing-account", blocked, manual_values=values)
-        self.assertIn('name="manual_accounts_0_id" value="A123"', result_page)
+        blocked = run_demo("missing-account", manual_values=rules)
+        result_page = render_page("missing-account", blocked, manual_values=rules)
+        self.assertIn('name="manual_accounts_id_setting" value="NEW-"', result_page)
 
-        result = run_demo("missing-account", manual_values=values, approve_retry=True)
+        result = run_demo("missing-account", manual_values=rules, approve_retry=True)
 
-        self.assertEqual(result.staged.customers[0].name, "Edited Customer")
-        self.assertEqual(result.staged.accounts[1].id, "A123")
-        self.assertEqual(result.staged.accounts[1].balance_paise, 97500)
-        self.assertEqual(result.staged.transactions[0].account_id, "A123")
-        self.assertEqual(result.staged.transactions[0].amount_paise, -12300)
+        self.assertEqual([row.name for row in result.staged.customers], ["DEMO CUSTOMER ONE", "DEMO CUSTOMER TWO"])
+        self.assertEqual([row.id for row in result.staged.accounts], ["NEW-A001", "NEW-A002"])
+        self.assertEqual([row.balance_paise for row in result.staged.accounts], [200000, 500000])
+        self.assertEqual([row.account_id for row in result.staged.transactions], ["NEW-A001", "NEW-A002"])
+        self.assertEqual([row.amount_paise for row in result.staged.transactions], [30000, -50000])
         self.assertEqual(result.remaining, [])
 
-    def test_custom_mapping_rejects_invalid_dates_amounts_and_links(self):
+    def test_custom_mapping_rejects_invalid_rules_and_links(self):
         source = read_demo_source()
-        defaults = {key: str(default) for _, _, _, _, key, _, default in staged_fields(source)}
-        for key, value, message in (
-            ("manual_customers_0_date_of_birth", "2025-02-30", "valid date"),
-            ("manual_accounts_0_balance_paise", "12.34", "whole number of paise"),
-            ("manual_transactions_0_account_id", "UNKNOWN", "which is missing"),
+        defaults = default_manual_rules()
+        for changes, message in (
+            ({"manual_customers_date_of_birth": "month-first"}, "Invalid birth date"),
+            ({"manual_accounts_balance_paise": "scale", "manual_accounts_balance_paise_setting": "12.34"}, "whole-number multiplier"),
+            ({"manual_transactions_account_id": "prefix", "manual_transactions_account_id_setting": "UNKNOWN-"}, "which is missing"),
+            ({"manual_accounts_account_type_setting": "SAV=SAVINGS"}, "must cover exactly"),
         ):
-            with self.subTest(key=key), self.assertRaisesRegex(ValueError, message):
-                build_manual_records(source, {**defaults, key: value})
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, message):
+                build_manual_records(source, defaults | changes)
 
     @patch("nexora.review.propose_account_mappings")
     def test_mapping_proposal_streams_live_steps_before_the_review_page(self, propose):

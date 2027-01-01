@@ -58,7 +58,7 @@ The regular demo uses its predefined mappings. When explicit approvals are suppl
 
 On the AI-enabled review page, choose a scenario and select **Suggest account mappings**. The proposal appears inline before the migration runs. Review or adjust the staging types, then select **Approve mappings and run**. The result shows the approved values, and any approved retry reuses them.
 
-Use **Custom mapping** to type staging values for any customer, account, or transaction field in the demo. The editor shows the legacy values and starts with the existing conversion defaults, without calling Ollama. The migration checks date and amount formats, allowed account types, unique IDs, and links between records before loading. An approved retry reuses the manual values.
+Use **Custom mapping** to set one transformation per attribute across a whole table, without calling Ollama. For example, map legacy account codes to staging types, choose how to read all customer birth dates, or apply a balance multiplier. The migration validates the converted values and links before loading. An approved retry uses the same rules.
 
 With Ollama running locally and `qwen3:4b` installed, add `--ai` to the command you want to use:
 
@@ -69,7 +69,11 @@ With Ollama running locally and `qwen3:4b` installed, add `--ai` to the command 
 
 Both live scenarios were verified with `qwen3:4b`. For the missing-account scenario, the investigation linked `A001` to `T001` and the workflow recommended an approved retry. For the wrong-owner scenario, the investigation confirmed the difference between expected customer `C001` and staged customer `C002`, and the workflow kept cutover blocked without offering a retry. If the model is unavailable, the demo shows the reconciliation findings and any rule-based recommendation. The demo uses fictional data and requires no database credentials.
 
-### Run the investigation tests
+### Run history
+
+The CLI and review page save completed migrations to `.nexora/run-history.sqlite3`. The directory is ignored by Git. Open **Run history** to inspect a run's mapping configuration, differences, agent evidence, retry decision, and final staged records. A retry approved from a saved browser run links back to that blocked run and shows its initial and final reconciliation results. The blocked run also links forward to its retries. Earlier entries remain available.
+
+### Run the tests
 
 ```powershell
 & '.\.venv\Scripts\python.exe' -B -m unittest discover -s tests -v

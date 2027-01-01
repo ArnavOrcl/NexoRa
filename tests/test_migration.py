@@ -14,7 +14,7 @@ from nexora.migration import (
     retry_account,
 )
 from nexora.source import LegacyAccount, LegacyCustomer, LegacyRecords, LegacyTransaction, read_demo_source
-from nexora.manual import staged_fields
+from nexora.manual import default_manual_rules
 from nexora.review import staging_comparison, staging_preview
 
 DEMO_SOURCE = read_demo_source()
@@ -108,6 +108,7 @@ class SourceReaderTests(unittest.TestCase):
         self.assertIn("A001", staging_preview(retried))
         self.assertIn("T001", staging_preview(retried))
         self.assertIn("after the approved retry", staging_preview(retried))
+        self.assertIn('id="staging-tab-accounts" name="staging-table" type="radio" value="accounts" checked', staging_preview(retried))
 
     def test_wrong_owner_preview_shows_the_staged_customer(self):
         result = run_demo("wrong-owner")
@@ -115,13 +116,23 @@ class SourceReaderTests(unittest.TestCase):
         self.assertEqual(result.expected.accounts[0].customer_id, "C001")
         self.assertEqual(result.staged.accounts[0].customer_id, "C002")
         self.assertIn("<code>A001</code></th><td>C002</td>", staging_preview(result))
-        self.assertIn('<td class="compare-old">C001</td><td class="compare-new">C002</td>', staging_preview(result))
+        self.assertIn('<td class="compare-old">C001</td><td class="compare-new is-changed">C002</td>', staging_preview(result))
 
     def test_compare_matches_a_renamed_account_and_shows_source_transaction_units(self):
-        values = {key: str(default) for _, _, _, _, key, _, default in staged_fields(DEMO_SOURCE)}
-        values.update({"manual_accounts_0_id": "A123", "manual_transactions_0_account_id": "A123"})
+        values = default_manual_rules() | {
+            "manual_accounts_id": "prefix", "manual_accounts_id_setting": "NEW-",
+            "manual_transactions_account_id": "prefix", "manual_transactions_account_id_setting": "NEW-",
+        }
         result = run_demo("clean", manual_values=values)
 
-        self.assertIn('<td class="compare-old">A001</td><td class="compare-new">A123</td>', staging_comparison("accounts", result))
-        self.assertIn('<td class="compare-old">300 rupees + DEBIT</td><td class="compare-new">-30000</td>', staging_comparison("transactions", result))
+        self.assertIn('<td class="compare-old">A001</td><td class="compare-new is-changed">NEW-A001</td>', staging_comparison("accounts", result))
+        self.assertIn('<td class="compare-old">300 rupees + DEBIT</td><td class="compare-new is-changed">-30000</td>', staging_comparison("transactions", result))
         self.assertEqual(staging_preview(result).count('role="switch"'), 3)
+
+    def test_compare_highlights_only_changed_values_and_marks_record_boundaries(self):
+        result = run_demo("clean")
+        customers = staging_comparison("customers", result)
+
+        self.assertIn('<td class="compare-old">C001</td><td class="compare-new">C001</td>', customers)
+        self.assertIn('<td class="compare-old">12/05/1995</td><td class="compare-new is-changed">1995-05-12</td>', customers)
+        self.assertEqual(customers.count('class="record-end"'), len(result.source.customers))

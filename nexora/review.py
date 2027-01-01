@@ -5,11 +5,14 @@ from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from json import dumps
 from pathlib import Path
+from sqlite3 import Error as SQLiteError
 from urllib.parse import parse_qs
 
 from nexora.demo import SCENARIOS, DemoResult, run_demo
+from nexora.history import read_run, recent_runs, record_run
+from nexora.history_view import render_history, render_saved_run
 from nexora.investigation import Investigation, ToolResult
-from nexora.manual import build_manual_records, legacy_value, staged_fields
+from nexora.manual import COLUMN_RULES, RULE_LABELS, build_manual_records, default_manual_rules, legacy_value
 from nexora.mapping import ACCOUNT_TYPES, MappingProposal, source_account_codes, validate_approved_mappings
 from nexora.migration import Discrepancy, convert_transaction
 from nexora.ollama import MODEL, ask_ollama, propose_account_mappings
@@ -63,7 +66,7 @@ def display_value(value: str | int | None) -> str:
 
 
 def staging_table(
-    title: str, columns: tuple[str, ...], result: DemoResult, *, expanded: bool = False
+    title: str, columns: tuple[str, ...], result: DemoResult
 ) -> str:
     table = title.lower()
     rows = getattr(result.staged, table)
@@ -77,14 +80,14 @@ def staging_table(
     if not rows:
         body = f'<tr><td colspan="{len(columns)}">No staged rows.</td></tr>'
     return (
-        f'<details class="staging-table"{" open" if expanded else ""}>'
-        f'<summary><strong>{escape(title)}</strong><span>{len(rows)} {"row" if len(rows) == 1 else "rows"}</span></summary>'
+        f'<section class="staging-table staging-page" data-table="{escape(table)}" aria-label="{escape(title)}">'
+        '<div class="staging-table-tools">'
         '<label class="compare-toggle"><input type="checkbox" role="switch" '
         f'aria-label="Compare {escape(table)} with old" aria-controls="{table}-comparison"> '
-        'Compare with old</label>'
+        'Compare with old</label></div>'
         f'<div class="table-scroll staging-current"><table aria-label="Staged {escape(table)}">'
         f'<thead><tr>{headings}</tr></thead><tbody>{body}</tbody></table></div>'
-        f'{staging_comparison(table, result)}</details>'
+        f'{staging_comparison(table, result)}</section>'
     )
 
 
@@ -94,21 +97,28 @@ def staging_comparison(table: str, result: DemoResult) -> str:
     actual_rows = {row.id: row for row in getattr(result.staged, table)}
     rows = []
 
-    def comparison_row(record_id: str, field: str, old: str | int | None, new: str | int | None) -> None:
+    def comparison_row(
+        record_id: str, field: str, old: str | int | None, new: str | int | None, *, last_field: bool
+    ) -> None:
+        boundary = ' class="record-end"' if last_field else ""
+        changed = " is-changed" if new is not None and old != new else ""
         rows.append(
-            f'<tr><th scope="row"><code>{escape(record_id)}</code></th><td><code>{escape(field)}</code></td>'
+            f'<tr{boundary}><th scope="row"><code>{escape(record_id)}</code></th><td><code>{escape(field)}</code></td>'
             f'<td class="compare-old">{escape(display_value(old))}</td>'
-            f'<td class="compare-new">{escape(display_value(new))}</td></tr>'
+            f'<td class="compare-new{changed}">{escape(display_value(new))}</td></tr>'
         )
 
     # Original and approved rows keep their order, even when a reviewer renames an ID.
     for legacy, expected in zip(legacy_rows, expected_rows, strict=True):
         actual = actual_rows.pop(expected.id, None)
         for field in expected._fields:
-            comparison_row(legacy.id, field, legacy_value(legacy, field), getattr(actual, field, None))
+            comparison_row(
+                legacy.id, field, legacy_value(legacy, field), getattr(actual, field, None),
+                last_field=field == expected._fields[-1],
+            )
     for actual in actual_rows.values():
         for field, value in actual._asdict().items():
-            comparison_row(actual.id, field, None, value)
+            comparison_row(actual.id, field, None, value, last_field=field == actual._fields[-1])
 
     body = "".join(rows) or '<tr><td colspan="4">No rows to compare.</td></tr>'
     return (
@@ -128,15 +138,26 @@ def staging_preview(result: DemoResult | None) -> str:
         return heading + '<p class="section-note">Run a demo to inspect the loaded rows.</p></section>'
 
     stage = "after the approved retry" if result.after_retry is not None else "after the initial load"
+    tabs = []
+    for name in ("customers", "accounts", "transactions"):
+        count = len(getattr(result.staged, name))
+        checked = ' checked' if name == "accounts" else ''
+        tabs.append(
+            f'<input class="staging-tab-input" id="staging-tab-{name}" name="staging-table" type="radio" '
+            f'value="{name}"{checked}><label for="staging-tab-{name}">'
+            f'{name.title()} <span>{count} {"row" if count == 1 else "rows"}</span></label>'
+        )
     return (
         heading + f'<p class="section-note">Rows read from the in-memory SQLite database {stage}.</p>'
+        + '<fieldset class="staging-switcher"><legend>Choose a staging table</legend>'
+        + f'<div class="staging-tabs">{"".join(tabs)}</div>'
         + staging_table("Customers", ("Customer ID", "Name", "Date of birth"), result)
         + staging_table(
             "Accounts", ("Account ID", "Customer ID", "Balance (paise)", "Account type"),
-            result, expanded=True,
+            result,
         )
         + staging_table("Transactions", ("Transaction ID", "Account ID", "Amount (paise)"), result)
-        + '</section>'
+        + '</fieldset></section>'
     )
 
 
@@ -241,20 +262,34 @@ def mapping_review(scenario: str, proposals: tuple[MappingProposal, ...]) -> str
 
 
 def custom_mapping_review(scenario: str, values: dict[str, str], error: str) -> str:
-    tables = {"customers": [], "accounts": [], "transactions": []}
-    for table, _, record_id, field, key, before, default in staged_fields(read_demo_source()):
-        current = escape(values.get(key, str(default)))
-        label = escape(f"{record_id} {field}")
-        tables[table].append(
-            f'<tr><th scope="row"><code>{escape(record_id)}</code></th><td><code>{escape(field)}</code></td>'
-            f'<td>{escape(str(before))}</td><td><input type="text" name="{key}" value="{current}" '
-            f'aria-label="{label}" required maxlength="160"></td></tr>'
-        )
+    settings = default_manual_rules() | values
+    tables = {}
+    for table, columns in COLUMN_RULES.items():
+        rows = []
+        for column in columns:
+            key = f"manual_{table}_{column.target}"
+            label = escape(f"{table} {column.target}")
+            options = "".join(
+                f'<option value="{operation}"{" selected" if settings[key] == operation else ""}>'
+                f'{escape(RULE_LABELS[operation])}</option>'
+                for operation in column.operations
+            )
+            setting = ""
+            if column.setting_label:
+                setting = (
+                    f'<input type="text" name="{key}_setting" value="{escape(settings[f"{key}_setting"])}" '
+                    f'placeholder="{escape(column.setting_label)}" aria-label="{label} rule setting" maxlength="160">'
+                )
+            rows.append(
+                f'<tr><th scope="row"><code>{escape(column.source)}</code></th><td><code>{escape(column.target)}</code></td>'
+                f'<td><select name="{key}" aria-label="{label} rule">{options}</select></td><td>{setting}</td></tr>'
+            )
+        tables[table] = rows
     sections = "".join(
         f'<details class="staging-table"{" open" if table == "accounts" or error else ""}>'
         f'<summary><strong>{table.title()}</strong></summary>'
-        '<div class="table-scroll"><table><thead><tr><th scope="col">Record</th><th scope="col">Attribute</th>'
-        f'<th scope="col">Legacy value</th><th scope="col">Your staging value</th></tr></thead><tbody>{"".join(rows)}'
+        '<div class="table-scroll"><table><thead><tr><th scope="col">Legacy attribute</th><th scope="col">Staging attribute</th>'
+        f'<th scope="col">Rule</th><th scope="col">Setting</th></tr></thead><tbody>{"".join(rows)}'
         '</tbody></table></div></details>'
         for table, rows in tables.items()
     )
@@ -262,24 +297,27 @@ def custom_mapping_review(scenario: str, values: dict[str, str], error: str) -> 
     return (
         '<section class="panel mapping-review" id="mapping-review" aria-labelledby="mapping-title">'
         '<h2 id="mapping-title">Custom mapping</h2>'
-        '<p class="section-note">Edit staging values directly. Use YYYY-MM-DD for dates and whole paise for amounts. '
-        'If you change a record ID, update any fields that refer to it.</p>'
+        '<p class="section-note">Set one transformation per attribute. Each rule applies to every row in its table. '
+        'Use the same prefix for an ID and any attribute that references it.</p>'
         f'{alert}<form class="mapping-form" action="/run#results" method="post">'
         f'<input type="hidden" name="scenario" value="{escape(scenario)}">'
         '<input type="hidden" name="manual_review" value="1">'
-        f'{sections}<div class="form-actions"><button>Apply custom values and run</button>'
+        f'{sections}<div class="form-actions"><button>Apply rules and run</button>'
         '<span class="form-progress" role="status"></span></div></form></section>'
     )
 
 
 def result_action(
-    result: DemoResult, approved_mapping: dict[str, str] | None = None, manual_values: dict[str, str] | None = None
+    result: DemoResult, approved_mapping: dict[str, str] | None = None, manual_values: dict[str, str] | None = None,
+    run_id: str | None = None,
 ) -> str:
     if result.after_retry is not None:
         detail = difference_table(result.remaining) if result.remaining else "<p>No differences remain.</p>"
         return '<aside class="review-action retry-outcome"><h3>After approved retry</h3>' + detail + '</aside>'
     if result.recommendation is not None:
         inputs = mapping_inputs(approved_mapping)
+        if run_id is not None:
+            inputs += f'<input type="hidden" name="retry_of" value="{escape(run_id)}">'
         if manual_values is not None:
             inputs += '<input type="hidden" name="manual_review" value="1">' + "".join(
                 f'<input type="hidden" name="{escape(key)}" value="{escape(value)}">'
@@ -304,6 +342,7 @@ def render_page(
     scenario: str = "clean", result: DemoResult | None = None, ai_enabled: bool = False, *,
     proposals: tuple[MappingProposal, ...] | None = None, mapping_error: str = "",
     approved_mapping: dict[str, str] | None = None, manual_values: dict[str, str] | None = None,
+    run_id: str | None = None, history_error: bool = False,
 ) -> str:
     options = "".join(
         f'<label class="scenario-option" for="scenario-{key}">'
@@ -334,7 +373,7 @@ def render_page(
     if result is not None:
         status = "Cutover blocked" if result.remaining else "Reconciliation passed"
         status_class = "blocked" if result.remaining else "passed"
-        action = result_action(result, approved_mapping, manual_values)
+        action = result_action(result, approved_mapping, manual_values, run_id)
         findings = (
             '<section class="results panel" id="results" aria-label="Results">'
             '<div class="results-heading"><div><p class="context">Migration result</p>'
@@ -345,7 +384,11 @@ def render_page(
             summary = ", ".join(f"{code} → {target}" for code, target in approved_mapping.items())
             findings += f'<p class="section-note"><strong>Approved account mappings</strong> {escape(summary)}</p>'
         if manual_values is not None:
-            findings += '<p class="section-note">This run used your custom staging values.</p>'
+            findings += '<p class="section-note">This run applied your custom attribute rules.</p>'
+        if run_id is not None:
+            findings += f'<p class="section-note history-links"><a href="/history/{escape(run_id)}">Saved run <code>{escape(run_id[:12])}</code></a></p>'
+        elif history_error:
+            findings += '<p class="agent-message" role="status">Run history could not be saved locally.</p>'
         if result.initial:
             count = len(result.initial)
             findings += (
@@ -379,6 +422,7 @@ def render_page(
     <a href="#review">Migration review</a>
     <a href="#staging">Staging tables</a>
     <a href="#conversions">Conversion rules</a>
+    <a href="/history">Run history</a>
   </nav>
   <p class="engine">{'Local AI · ' + escape(MODEL) if ai_enabled else 'Rules mode'}</p>
 </aside>
@@ -537,6 +581,18 @@ class ReviewHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path == "/":
             self.send_page(render_page(ai_enabled=self.ai_enabled))
+        elif self.path == "/history" or self.path.startswith("/history/"):
+            try:
+                if self.path == "/history":
+                    self.send_page(render_history(recent_runs()))
+                else:
+                    saved = read_run(self.path.removeprefix("/history/"))
+                    if saved is None:
+                        self.send_error(404, "Run not found")
+                    else:
+                        self.send_page(render_saved_run(saved))
+            except (OSError, SQLiteError):
+                self.send_error(500, "Run history is unavailable")
         elif self.path in STATIC_FILES:
             path, media_type = STATIC_FILES[self.path]
             try:
@@ -587,7 +643,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
             manual_values = {key: values[0] for key, values in fields.items()}
             try:
                 if data.get("manual_review") != ["1"] or any(len(values) != 1 for values in fields.values()):
-                    raise ValueError("Enter one value for each staging field.")
+                    raise ValueError("Enter one rule per staging attribute.")
                 if approved_mapping is not None:
                     raise ValueError("Choose custom values or account mapping approval for this run.")
                 build_manual_records(read_demo_source(), manual_values)
@@ -602,14 +658,33 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 return
             investigator = None
 
+        retry_of = None
+        if approve_retry and "retry_of" in data:
+            ids = data["retry_of"]
+            if len(ids) != 1 or len(ids[0]) != 32:
+                self.send_error(400, "Invalid original run ID")
+                return
+            retry_of = ids[0]
+            try:
+                original = read_run(retry_of)
+            except (OSError, SQLiteError):
+                self.send_error(500, "Could not read the original run")
+                return
+            if (
+                original is None or original.summary.scenario != scenario or original.summary.status != "blocked"
+                or original.evidence["retry_recommendation"] is None or original.evidence["after_retry"] is not None
+                or original.evidence["approved_account_mapping"] != approved_mapping
+                or original.evidence["custom_rules"] != manual_values
+            ):
+                self.send_error(400, "Retry approval must match the original blocked run and its mapping rules")
+                return
+
         if not streaming:
             result = run_demo(
                 scenario, approve_retry=approve_retry, investigator=investigator,
                 approved_account_mapping=approved_mapping, manual_values=manual_values,
             )
-            self.send_page(render_page(
-                scenario, result, self.ai_enabled, approved_mapping=approved_mapping, manual_values=manual_values
-            ))
+            self.send_page(self.completed_page(scenario, result, approve_retry, approved_mapping, manual_values, retry_of))
             return
 
         try:
@@ -619,11 +694,26 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 approved_account_mapping=approved_mapping, manual_values=manual_values,
                 on_stage=lambda stage: self.send_update(stage=stage),
             )
-            self.send_update(html=render_page(
-                scenario, result, self.ai_enabled, approved_mapping=approved_mapping, manual_values=manual_values
-            ))
+            self.send_update(html=self.completed_page(scenario, result, approve_retry, approved_mapping, manual_values, retry_of))
         except (BrokenPipeError, ConnectionResetError):
             return
+
+    def completed_page(
+        self, scenario: str, result: DemoResult, retry_approved: bool,
+        approved_mapping: dict[str, str] | None, manual_values: dict[str, str] | None,
+        retry_of: str | None = None,
+    ) -> str:
+        try:
+            run = record_run(
+                scenario, result, retry_approved=retry_approved,
+                approved_mapping=approved_mapping, manual_rules=manual_values, retry_of=retry_of,
+            )
+        except (OSError, SQLiteError):
+            run = None
+        return render_page(
+            scenario, result, self.ai_enabled, approved_mapping=approved_mapping, manual_values=manual_values,
+            run_id=run.id if run is not None else None, history_error=run is None,
+        )
 
     def send_mapping_proposal(self, scenario: str, *, streaming: bool) -> None:
         try:

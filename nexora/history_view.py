@@ -1,0 +1,194 @@
+"""Render read-only run history for the local review app."""
+
+from dataclasses import asdict
+from html import escape
+from json import dumps
+
+from nexora.demo import SCENARIOS
+from nexora.history import RunSummary, SavedRun
+from nexora.manual import COLUMN_RULES, RULE_LABELS
+
+
+def history_page(title: str, content: str) -> str:
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{escape(title)} | NexoRA</title><link rel="stylesheet" href="/review.css">
+</head>
+<body class="history-view"><div class="app-shell">
+  <aside class="sidebar">
+    <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">N</span>NexoRA</a>
+    <nav aria-label="Workspace"><a href="/">Migration review</a><a href="/history" aria-current="page">Run history</a></nav>
+  </aside>
+  <main class="workspace"><header class="page-header"><h1>{escape(title)}</h1></header>{content}</main>
+</div></body></html>"""
+
+
+def status_label(status: str) -> str:
+    return "Reconciliation passed" if status == "passed" else "Cutover blocked"
+
+
+def run_link(run_id: str) -> str:
+    return f'<a href="/history/{escape(run_id)}"><code>{escape(run_id[:12])}</code></a>'
+
+
+def render_history(runs: list[RunSummary]) -> str:
+    rows = "".join(
+        f'<tr><td>{run_link(run.id)}</td>'
+        f'<td>{escape(SCENARIOS.get(run.scenario, run.scenario))}</td>'
+        f'<td>{status_label(run.status)}</td><td><time datetime="{escape(run.completed_at)}">'
+        f'{escape(run.completed_at[:19].replace("T", " "))} UTC</time></td>'
+        f'<td>{run_link(run.retry_of) if run.retry_of else "—"}</td></tr>'
+        for run in runs
+    )
+    content = '<p>No completed runs have been saved yet.</p>'
+    if rows:
+        content = (
+            '<div class="table-scroll history-links"><table><thead><tr><th>Run ID</th><th>Scenario</th>'
+            f'<th>Result</th><th>Completed</th><th>Retry of</th></tr></thead><tbody>{rows}</tbody></table></div>'
+        )
+    return history_page("Run history", '<section class="panel">' + content + '</section>')
+
+
+def data_table(headers: tuple[str, ...], rows) -> str:
+    head = "".join(f'<th scope="col">{escape(header)}</th>' for header in headers)
+    body = "".join(
+        "<tr>" + "".join(f'<td>{escape(str(value)) if value is not None else "—"}</td>' for value in row) + "</tr>"
+        for row in rows
+    )
+    return f'<div class="table-scroll"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
+
+
+def differences(issues: list[dict], empty_message: str) -> str:
+    if not issues:
+        return f'<p class="section-note">{escape(empty_message)}</p>'
+    return data_table(
+        ("Record", "Attribute", "Expected", "In staging"),
+        ((f'{issue["table"]}/{issue["record_id"]}', issue["field"], issue["expected"],
+          issue["actual"] if issue["actual"] is not None else "Missing") for issue in issues),
+    )
+
+
+def mapping_panel(evidence: dict) -> str:
+    manual = evidence["custom_rules"]
+    parts = [f'<p class="section-note">Declared source date format: {escape(evidence["source_date_format"])}</p>']
+    if manual is not None:
+        rows = []
+        for table, columns in COLUMN_RULES.items():
+            for column in columns:
+                key = f"manual_{table}_{column.target}"
+                if key in manual:
+                    operation = manual[key]
+                    setting = manual.get(f"{key}_setting") if operation in ("prefix", "scale", "map-codes") else None
+                    rows.append((table, column.target, RULE_LABELS.get(operation, operation), setting))
+        if rows:
+            parts.append(data_table(("Table", "Staging attribute", "Rule", "Setting"), rows))
+        else:
+            parts.append('<p class="section-note">This run used an earlier custom mapping format. See the JSON tab for its saved values.</p>')
+    else:
+        account_types = evidence["approved_account_mapping"] or evidence.get("default_account_mapping")
+        if account_types:
+            parts.append(data_table(("Legacy account code", "Staging type"), account_types.items()))
+        else:
+            parts.append('<p class="section-note">This run did not save individual account-type mappings.</p>')
+    return "".join(parts)
+
+
+def agent_panel(evidence: dict) -> str:
+    agent = evidence["investigation"]
+    if agent is None:
+        note = evidence["investigation_error"] or "No AI investigation was recorded for this run."
+        return f'<p class="section-note">{escape(note)}</p>'
+
+    titles = {
+        "reconciliation": "Compared source and staging",
+        "load_report": "Checked which accounts were sent to staging",
+        "source_relationships": "Traced the source relationships",
+    }
+    steps = []
+    for index, step in enumerate(agent["trace"], 1):
+        name = step["call"]["name"]
+        details = step["data"]
+        cited = '<span class="evidence-used">Cited</span>' if index in agent["evidence_steps"] else ""
+        description = ""
+        if name == "reconciliation":
+            description = differences(details["discrepancies"], "No differences.")
+        elif name == "load_report":
+            accounts = ", ".join(details["accounts_submitted"]) or "None"
+            description = f'<p>Accounts sent: {escape(accounts)}</p>'
+        elif name == "source_relationships" and details["account"] is not None:
+            account = details["account"]
+            transactions = ", ".join(row["id"] for row in details["transactions"]) or "None"
+            description = data_table(("Account", "Source customer", "Linked transactions"), (
+                (account["id"], account["customer_id"], transactions),
+            ))
+        steps.append(f'<li><strong>{escape(titles.get(name, name))}</strong>{cited}{description}</li>')
+    return f'<p class="history-agent-summary">{escape(agent["explanation"])}</p><ol class="history-evidence">{"".join(steps)}</ol>'
+
+
+def staged_panel(evidence: dict) -> str:
+    parts = []
+    for table, rows in evidence["staged"].items():
+        content = data_table(tuple(rows[0]), (tuple(row.values()) for row in rows)) if rows else '<p class="section-note">No staged rows.</p>'
+        parts.append(f'<h3>{escape(table.title())} <span class="section-note">{len(rows)}</span></h3>{content}')
+    return "".join(parts)
+
+
+def json_panel(run: SavedRun) -> str:
+    data = asdict(run)
+    formatted = escape(dumps(data, indent=2, ensure_ascii=False))
+    compact = escape(dumps(data, separators=(",", ":"), ensure_ascii=False))
+    return (
+        '<div class="history-json"><label class="compare-toggle">'
+        '<input type="checkbox" role="switch" aria-controls="saved-run-json" checked> Beautify JSON</label>'
+        '<div id="saved-run-json">'
+        f'<pre class="history-data json-formatted"><code>{formatted}</code></pre>'
+        f'<pre class="history-data json-compact"><code>{compact}</code></pre></div></div>'
+    )
+
+
+def render_saved_run(run: SavedRun) -> str:
+    evidence = run.evidence
+    summary = run.summary
+    after_retry = evidence["after_retry"]
+    retry = "Approved" if evidence["retry_approved"] else "No approval recorded"
+    status = escape(status_label(summary.status))
+    body = (
+        '<section class="panel history-summary" aria-label="Run summary">'
+        f'<span class="run-state {escape(summary.status)}">{status}</span>'
+        '<dl class="history-meta">'
+        f'<div><dt>Run ID</dt><dd><code>{escape(summary.id)}</code></dd></div>'
+        f'<div><dt>Completed</dt><dd>{escape(summary.completed_at[:19].replace("T", " "))} UTC</dd></div>'
+        f'<div><dt>Mapping</dt><dd>{escape(evidence["mapping_mode"].title())}</dd></div>'
+        f'<div><dt>Retry decision</dt><dd>{retry}</dd></div></dl>'
+    )
+    if summary.retry_of is not None:
+        body += f'<p class="history-links">Retry of run {run_link(summary.retry_of)}</p>'
+    if run.retries:
+        links = "".join(f'<li>{run_link(item.id)} · {status_label(item.status)}</li>' for item in run.retries)
+        body += f'<h3>Retries</h3><ul class="history-links">{links}</ul>'
+    body += '</section>'
+    results = '<h3>Initial differences</h3>' + differences(evidence["initial_differences"], "No differences on the initial load.")
+    if after_retry is not None:
+        results += '<h3>Reconciliation after retry</h3>' + differences(after_retry, "No differences remain.")
+
+    tabs = (
+        ("results", "Results", results), ("mappings", "Mapping rules", mapping_panel(evidence)),
+        ("agent", "Agent evidence", agent_panel(evidence)), ("records", "Staged records", staged_panel(evidence)),
+        ("json", "JSON", json_panel(run)),
+    )
+    controls = "".join(
+        f'<input class="staging-tab-input" id="history-tab-{key}" name="history-section" type="radio"'
+        f'{" checked" if key == "results" else ""}><label for="history-tab-{key}">{label}</label>'
+        for key, label, _ in tabs
+    )
+    panels = "".join(
+        f'<section class="history-panel" data-history-panel="{key}" aria-label="{label}">{content}</section>'
+        for key, label, content in tabs
+    )
+    body += (
+        '<section class="panel history-detail"><fieldset class="staging-switcher"><legend>Run details</legend>'
+        f'<div class="staging-tabs">{controls}</div>{panels}</fieldset></section>'
+    )
+    return history_page(SCENARIOS.get(summary.scenario, summary.scenario), body)
