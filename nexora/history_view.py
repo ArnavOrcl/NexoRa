@@ -136,7 +136,15 @@ def agent_panel(evidence: dict) -> str:
 def staged_panel(evidence: dict) -> str:
     parts = []
     for table, rows in evidence["staged"].items():
-        content = data_table(tuple(rows[0]), (tuple(row.values()) for row in rows)) if rows else '<p class="section-note">No staged rows.</p>'
+        content = '<p class="section-note">No staged rows.</p>'
+        if rows:
+            columns = tuple(rows[0])
+            values = [tuple(row[field] for field in columns) for row in rows]
+            if evidence.get("staging_reference"):
+                timestamps = (evidence.get("staged_updated_at") or {}).get(table, {})
+                values = [(*value, timestamps.get(row["id"]) or "Unknown") for row, value in zip(rows, values)]
+                columns += ("Last updated (UTC)",)
+            content = data_table(columns, values)
         parts.append(f'<h3>{escape(table.title())} <span class="section-note">{len(rows)}</span></h3>{content}')
     return "".join(parts)
 
@@ -181,6 +189,10 @@ def render_saved_run(run: SavedRun, *, ai_enabled: bool = False) -> str:
     )
     if summary.retry_of is not None:
         body += f'<p class="history-links">Retry of run {run_link(summary.retry_of)}</p>'
+    if evidence.get("correction_of") is not None:
+        body += f'<p class="history-links">Approved owner correction of run {run_link(evidence["correction_of"])}</p>'
+    if evidence.get("staging_reference"):
+        body += f'<p>Oracle staging run ID <code>{escape(evidence["staging_reference"])}</code></p>'
     if run.retries:
         links = "".join(f'<li>{run_link(item.id)} · {status_label(item.status)}</li>' for item in run.retries)
         body += f'<h3>Retries</h3><ul class="history-links">{links}</ul>'
@@ -188,11 +200,14 @@ def render_saved_run(run: SavedRun, *, ai_enabled: bool = False) -> str:
     results = '<h3>Initial differences</h3>' + differences(evidence["initial_differences"], "No differences on the initial load.")
     if after_retry is not None:
         results += '<h3>Reconciliation after retry</h3>' + differences(after_retry, "No differences remain.")
+    if evidence.get("after_correction") is not None:
+        results += '<h3>Reconciliation after owner correction</h3>' + differences(evidence["after_correction"], "No differences remain.")
 
     result_data = {
         "status": summary.status, "initial_differences": evidence["initial_differences"],
         "retry_approved": evidence["retry_approved"], "retry_recommendation": evidence["retry_recommendation"],
         "retry_of": summary.retry_of, "after_retry": after_retry,
+        "correction_of": evidence.get("correction_of"), "after_correction": evidence.get("after_correction"),
     }
     mapping_data = {field: evidence.get(field) for field in (
         "mapping_mode", "approved_account_mapping", "default_account_mapping", "custom_rules", "source_date_format",

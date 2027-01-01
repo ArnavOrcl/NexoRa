@@ -5,14 +5,14 @@ from dataclasses import dataclass
 
 from nexora.mapping import validate_approved_mappings
 from nexora.migration import Account, Customer, Records, Transaction, convert_customer, convert_transaction
-from nexora.source import LegacyAccount, LegacyCustomer, LegacyRecords, LegacyTransaction
+from nexora.source import DEMO_ACCOUNT_TYPES, LegacyAccount, LegacyCustomer, LegacyRecords, LegacyTransaction
 
 
-def legacy_value(legacy: LegacyCustomer | LegacyAccount | LegacyTransaction, field: str) -> str | int:
+def legacy_value(legacy: LegacyCustomer | LegacyAccount | LegacyTransaction, field: str, *, unit: str = "rupees") -> str | int:
     if field == "account_type":
         return legacy.type_code
     if field == "amount_paise":
-        return f"{legacy.amount_rupees} rupees + {legacy.direction}"
+        return f"{legacy.amount} {unit} + {legacy.direction}"
     return getattr(legacy, field)
 
 
@@ -27,8 +27,8 @@ RULE_LABELS = {
     "month-first": "Read MM/DD/YYYY",
     "scale": "Multiply by a whole number",
     "map-codes": "Map legacy codes",
-    "debit-negative": "Convert to paise, debit negative",
-    "credit-negative": "Convert to paise, credit negative",
+    "debit-negative": "Use source units and directions",
+    "credit-negative": "Reverse the declared directions",
 }
 
 
@@ -52,24 +52,31 @@ COLUMN_RULES = {
         ColumnRule("id", "id", ID_RULES, "Prefix, for example A-"),
         ColumnRule("customer_id", "customer_id", ID_RULES, "Use the customer ID prefix"),
         ColumnRule("balance_paise", "balance_paise", ("copy", "scale"), "Multiplier, for example 100", "1"),
-        ColumnRule("type_code", "account_type", ("map-codes",), "Legacy=staging pairs", "SAV=SAVINGS, CUR=CURRENT"),
+        ColumnRule("type_code", "account_type", ("map-codes",), "Legacy=staging pairs"),
     ),
     "transactions": (
         ColumnRule("id", "id", ID_RULES, "Prefix, for example T-"),
         ColumnRule("account_id", "account_id", ID_RULES, "Use the account ID prefix"),
-        ColumnRule("amount_rupees + direction", "amount_paise", ("debit-negative", "credit-negative")),
+        ColumnRule("amount + direction", "amount_paise", ("debit-negative", "credit-negative")),
     ),
 }
 
 
-def default_manual_rules() -> dict[str, str]:
+def default_manual_rules(source: LegacyRecords | None = None) -> dict[str, str]:
     settings = {}
     for table, columns in COLUMN_RULES.items():
         for column in columns:
             key = f"manual_{table}_{column.target}"
             settings[key] = column.operations[0]
             if column.setting_label:
-                settings[f"{key}_setting"] = column.default_setting
+                setting = column.default_setting
+                if column.target == "account_type":
+                    mapping = DEMO_ACCOUNT_TYPES if source is None else source.account_type_mapping
+                    if source is not None:
+                        observed = {account.type_code for account in source.accounts}
+                        mapping = {code: target for code, target in mapping.items() if code in observed}
+                    setting = ", ".join(f"{code}={target}" for code, target in mapping.items())
+                settings[f"{key}_setting"] = setting
     return settings
 
 
@@ -78,7 +85,7 @@ def compile_rule(column: ColumnRule, operation: str, setting: str, source: Legac
         raise ValueError(f"Choose a supported rule for {column.target}.")
     if operation == "map-codes":
         mapping = {}
-        for pair in setting.split(","):
+        for pair in setting.split(",") if setting.strip() else ():
             code, separator, target = (part.strip() for part in pair.partition("="))
             if not separator or not code or not target or code in mapping:
                 raise ValueError("Enter one account type mapping per code, for example SAV=SAVINGS, CUR=CURRENT.")
@@ -90,7 +97,9 @@ def compile_rule(column: ColumnRule, operation: str, setting: str, source: Legac
         return lambda row: convert_customer(row, source_date_format=date_format).date_of_birth
     if operation in ("debit-negative", "credit-negative"):
         sign = 1 if operation == "debit-negative" else -1
-        return lambda row: convert_transaction(row).amount_paise * sign
+        return lambda row: convert_transaction(
+            row, direction_signs=source.direction_signs, paise_per_unit=source.paise_per_unit,
+        ).amount_paise * sign
     if operation == "scale":
         if not re.fullmatch(r"[0-9]{1,18}", setting) or int(setting) == 0:
             raise ValueError(f"Enter a positive whole-number multiplier for {column.target}.")

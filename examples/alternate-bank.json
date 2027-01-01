@@ -1,0 +1,35 @@
+{
+  "bank_name": "Harbor Demo Bank",
+  "date_format": "YYYY-MM-DD",
+  "account_type_mapping": {"SV": "SAVINGS", "DDA": "CURRENT"},
+  "transaction": {
+    "source_unit": "paise",
+    "paise_per_unit": 1,
+    "direction_signs": {"OUT": -1, "IN": 1}
+  },
+  "tables": {
+    "customers": {"name": "party_master", "columns": {
+      "id": "party_key", "name": "display_name", "date_of_birth": "birth_iso"
+    }},
+    "accounts": {"name": "deposit_book", "columns": {
+      "id": "deposit_ref", "customer_id": "holder_key", "balance_paise": "balance_minor", "type_code": "product"
+    }},
+    "transactions": {"name": "posting_log", "columns": {
+      "id": "posting_ref", "account_id": "deposit_ref", "amount": "amount_minor", "direction": "flow"
+    }}
+  },
+  "data": {
+    "party_master": [
+      {"party_key": "P17", "display_name": "Sample Customer A", "birth_iso": "1991-07-18"},
+      {"party_key": "P42", "display_name": "Sample Customer B", "birth_iso": "1989-02-20"}
+    ],
+    "deposit_book": [
+      {"deposit_ref": "D17", "holder_key": "P17", "balance_minor": 85000, "product": "SV"},
+      {"deposit_ref": "D42", "holder_key": "P42", "balance_minor": 90000, "product": "DDA"}
+    ],
+    "posting_log": [
+      {"posting_ref": "POST-1", "deposit_ref": "D17", "amount_minor": 425, "flow": "OUT"},
+      {"posting_ref": "POST-2", "deposit_ref": "D42", "amount_minor": 1200, "flow": "IN"}
+    ]
+  }
+}

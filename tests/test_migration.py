@@ -1,5 +1,6 @@
 import unittest
 from contextlib import closing
+from pathlib import Path
 from unittest.mock import Mock
 
 from nexora.demo import run_demo
@@ -13,9 +14,9 @@ from nexora.migration import (
     reconcile,
     retry_account,
 )
-from nexora.source import LegacyAccount, LegacyCustomer, LegacyRecords, LegacyTransaction, read_demo_source
+from nexora.source import LegacyAccount, LegacyCustomer, LegacyRecords, LegacyTransaction, read_demo_source, read_source_profile
 from nexora.manual import default_manual_rules
-from nexora.review import staging_comparison, staging_preview
+from nexora.review import approved_mapping_from_form, render_page, staging_comparison, staging_preview
 
 DEMO_SOURCE = read_demo_source()
 DEMO_RECORDS = convert_records(DEMO_SOURCE)
@@ -79,6 +80,28 @@ class CustomerDateTests(unittest.TestCase):
 
 
 class SourceReaderTests(unittest.TestCase):
+    def test_alternate_bank_profile_controls_columns_conversions_and_retry(self):
+        profile = Path(__file__).resolve().parents[1] / "examples" / "alternate-bank.json"
+        source = read_source_profile(profile)
+        clean = run_demo("clean", source_reader=lambda: source)
+        retried = run_demo("missing-account", source_reader=lambda: source, approve_retry=True)
+
+        self.assertEqual(clean.staged.customers[0].id, "P17")
+        self.assertEqual(clean.staged.customers[0].date_of_birth, "1991-07-18")
+        self.assertEqual(clean.staged.accounts[0].account_type, "SAVINGS")
+        self.assertEqual(clean.staged.transactions[0].amount_paise, -425)
+        self.assertEqual(retried.recommendation.account_id, "D17")
+        self.assertEqual(retried.staged, clean.staged)
+
+        page = render_page(source=source, manual_values={})
+        self.assertIn("Harbor Demo Bank", page)
+        self.assertIn("party_key", page)
+        self.assertIn("amount_minor + flow", page)
+        self.assertIn("425 paise + OUT", staging_comparison("transactions", clean))
+        self.assertEqual(approved_mapping_from_form({
+            "reviewed_mappings": ["1"], "mapping_SV": ["SAVINGS"], "mapping_DDA": ["CURRENT"],
+        }, source), source.account_type_mapping)
+
     def test_retry_and_reconciliation_use_one_snapshot_from_the_supplied_reader(self):
         reader = Mock(return_value=LegacyRecords(
             customers=(LegacyCustomer("C010", "Alternate Customer", "12/05/1995"),),

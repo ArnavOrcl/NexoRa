@@ -5,6 +5,20 @@ from dataclasses import dataclass
 from nexora.migration import Discrepancy, Records
 
 
+def recommend_owner_correction(issues: list[Discrepancy]) -> Discrepancy | None:
+    """Offer an owner correction only when it accounts for the entire discrepancy."""
+    if len(issues) != 1:
+        return None
+    issue = issues[0]
+    if (
+        issue.table == "accounts" and issue.field == "customer_id"
+        and isinstance(issue.expected, str) and isinstance(issue.actual, str)
+        and issue.expected and issue.actual and issue.expected != issue.actual
+    ):
+        return issue
+    return None
+
+
 @dataclass(frozen=True)
 class RetryRecommendation:
     account_id: str

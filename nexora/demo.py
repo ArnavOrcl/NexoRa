@@ -8,10 +8,11 @@ from nexora.investigation import Investigation, InvestigationTools, Investigator
 from nexora.manual import build_manual_records
 from nexora.mapping import validate_approved_mappings
 from nexora.migration import (
-    Discrepancy, Records, convert_records, create_staging, load_records, read_staging, reconcile, retry_account,
+    Discrepancy, Records, compare_records, convert_records,
 )
 from nexora.recovery import RetryRecommendation, recommend_retry
 from nexora.source import LegacyRecords, read_demo_source
+from nexora.staging import SQLiteStaging, Staging
 
 SCENARIOS = {
     "clean": "Clean migration",
@@ -30,28 +31,28 @@ class DemoResult:
     after_retry: list[Discrepancy] | None = None
     investigation: Investigation | None = None
     investigation_error: str | None = None
+    staging_reference: str | None = None
+    after_correction: list[Discrepancy] | None = None
+    correction_of: str | None = None
+    staged_updated_at: dict[str, dict[str, str | None]] | None = None
 
     @property
     def remaining(self) -> list[Discrepancy]:
+        if self.after_correction is not None:
+            return self.after_correction
         return self.initial if self.after_retry is None else self.after_retry
 
 
-def run_demo(
+def prepare_migration(
     scenario: str,
+    source: LegacyRecords,
     *,
-    approve_retry: bool = False,
-    investigator: Investigator | None = None,
-    on_stage: Callable[[str], None] | None = None,
-    source_reader: Callable[[], LegacyRecords] = read_demo_source,
     approved_account_mapping: dict[str, str] | None = None,
     manual_values: dict[str, str] | None = None,
-) -> DemoResult:
+) -> tuple[Records, Records, tuple[str, str] | None]:
+    """Return the expected rows, initial load, and any simulated owner change."""
     if scenario not in SCENARIOS:
         raise ValueError(f"Unknown scenario: {scenario}")
-    if approve_retry and scenario != "missing-account":
-        raise ValueError("Retry requires the missing-account scenario")
-
-    source = source_reader()
     if approved_account_mapping is not None:
         if manual_values is not None:
             raise ValueError("Choose account mapping approval or custom values for this run.")
@@ -72,18 +73,43 @@ def run_demo(
             transactions=tuple(row for row in records.transactions if row.account_id != account_id),
         )
 
+    owner_change = None
+    if scenario == "wrong-owner":
+        account = expected.accounts[0]
+        wrong_owner = next((row for row in expected.customers if row.id != account.customer_id), None)
+        if wrong_owner is None:
+            raise ValueError("The wrong-owner scenario requires another source customer")
+        owner_change = (account.id, wrong_owner.id)
+    return expected, records, owner_change
+
+
+def run_demo(
+    scenario: str,
+    *,
+    approve_retry: bool = False,
+    investigator: Investigator | None = None,
+    on_stage: Callable[[str], None] | None = None,
+    source_reader: Callable[[], LegacyRecords] = read_demo_source,
+    approved_account_mapping: dict[str, str] | None = None,
+    manual_values: dict[str, str] | None = None,
+    staging_factory: Callable[[], Staging] = SQLiteStaging,
+) -> DemoResult:
+    if approve_retry and scenario != "missing-account":
+        raise ValueError("Retry requires the missing-account scenario")
     report_stage = on_stage or (lambda stage: None)
     report_stage("load")
-    with closing(create_staging()) as staging:
-        load_records(staging, records)
-        if scenario == "wrong-owner":
-            account = expected.accounts[0]
-            wrong_owner = next((row for row in expected.customers if row.id != account.customer_id), None)
-            if wrong_owner is None:
-                raise ValueError("The wrong-owner scenario requires another source customer")
-            staging.execute("UPDATE accounts SET customer_id = ? WHERE id = ?", (wrong_owner.id, account.id))
+    source = source_reader()
+    expected, records, owner_change = prepare_migration(
+        scenario, source, approved_account_mapping=approved_account_mapping, manual_values=manual_values,
+    )
+    report_stage("stage")
+    with closing(staging_factory()) as staging:
+        staging.load(records)
+        if owner_change is not None:
+            staging.change_owner(*owner_change)
         report_stage("reconcile")
-        initial = reconcile(staging, expected)
+        actual = staging.read()
+        initial = compare_records(expected, actual)
         recommendation = recommend_retry(expected, initial)
         investigation = None
         investigation_error = None
@@ -101,16 +127,19 @@ def run_demo(
         after_retry = None
         if recommendation is not None and approve_retry:
             report_stage("retry")
-            retry_account(staging, expected, recommendation.account_id)
+            staging.retry(expected, recommendation.account_id)
             report_stage("recheck")
-            after_retry = reconcile(staging, expected)
+            actual = staging.read()
+            after_retry = compare_records(expected, actual)
         return DemoResult(
             initial=initial,
             recommendation=recommendation,
             expected=expected,
-            staged=read_staging(staging),
+            staged=actual,
             source=source,
             after_retry=after_retry,
             investigation=investigation,
             investigation_error=investigation_error,
+            staging_reference=staging.reference,
+            staged_updated_at=staging.updated_at,
         )

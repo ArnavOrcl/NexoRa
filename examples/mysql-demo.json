@@ -1,0 +1,21 @@
+{
+  "bank_name": "HBFDI Bank",
+  "date_format": "DD/MM/YYYY",
+  "account_type_mapping": {"SAV": "SAVINGS", "CUR": "CURRENT"},
+  "transaction": {
+    "source_unit": "rupees",
+    "paise_per_unit": 100,
+    "direction_signs": {"DEBIT": -1, "CREDIT": 1}
+  },
+  "tables": {
+    "customers": {"name": "legacy_customers", "columns": {
+      "id": "id", "name": "name", "date_of_birth": "date_of_birth"
+    }},
+    "accounts": {"name": "legacy_accounts", "columns": {
+      "id": "id", "customer_id": "customer_id", "balance_paise": "balance_paise", "type_code": "type_code"
+    }},
+    "transactions": {"name": "legacy_transactions", "columns": {
+      "id": "id", "account_id": "account_id", "amount": "amount_rupees", "direction": "direction"
+    }}
+  }
+}

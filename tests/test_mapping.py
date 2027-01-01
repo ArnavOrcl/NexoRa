@@ -62,17 +62,22 @@ class MappingAgentTests(unittest.TestCase):
         self.assertIn('name="scenario" value="missing-account"', page)
         self.assertIn("Approve mappings and run", page)
 
-        data = {"reviewed_mappings": ["1"], "mapping_CUR": ["CURRENT"], "mapping_SAV": [""]}
-        with self.assertRaisesRegex(ValueError, "must be SAVINGS or CURRENT"):
+        data = {"reviewed_mappings": ["1"], "mapping_CUR": ["CURRENTXYS"], "mapping_SAV": [""]}
+        with self.assertRaisesRegex(ValueError, "printable characters"):
             approved_mapping_from_form(data)
 
         data["mapping_SAV"] = [" savings "]
         approved_mapping = approved_mapping_from_form(data)
         result = run_demo("missing-account", approved_account_mapping=approved_mapping)
+        self.assertEqual(result.staged.accounts[0].account_type, "CURRENTXYS")
         result_page = render_page("missing-account", result, True, approved_mapping=approved_mapping)
         self.assertIn("Approved account mappings", result_page)
         self.assertIn('type="hidden" name="mapping_SAV" value="SAVINGS"', result_page)
+        self.assertIn('type="hidden" name="mapping_CUR" value="CURRENTXYS"', result_page)
         self.assertIn("Approve retry in demo", result_page)
+        retried = run_demo("missing-account", approved_account_mapping=approved_mapping, approve_retry=True)
+        self.assertEqual(retried.staged.accounts[1].account_type, "CURRENTXYS")
+        self.assertEqual(retried.remaining, [])
 
     def test_custom_mapping_applies_and_retries_rules_across_all_tables(self):
         page = render_page("missing-account", manual_values={})
@@ -134,5 +139,6 @@ class MappingAgentTests(unittest.TestCase):
         ])
         page = handler.send_update.call_args.kwargs["html"]
         self.assertIn("Agent orchestration", page)
-        self.assertIn('data-stage="review-mappings" data-awaiting', page)
+        self.assertEqual(page.count('<ol class="workflow-map">'), 1)
+        self.assertIn('data-stage="review-mappings" data-awaiting aria-current="step"', page)
         self.assertIn("Mapping Agent proposal", page)

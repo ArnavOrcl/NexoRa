@@ -7,9 +7,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import NamedTuple
 
-from nexora.source import LegacyAccount, LegacyCustomer, LegacyRecords, LegacyTransaction
-
-DEFAULT_ACCOUNT_MAPPING = {"SAV": "SAVINGS", "CUR": "CURRENT"}
+from nexora.mapping import validate_account_type
+from nexora.source import DATE_FORMATS, DEMO_ACCOUNT_TYPES, DEMO_DIRECTION_SIGNS, LegacyAccount, LegacyCustomer, LegacyRecords, LegacyTransaction
 
 
 class Customer(NamedTuple):
@@ -33,7 +32,7 @@ class Transaction(NamedTuple):
 
 def convert_customer(source: LegacyCustomer, *, source_date_format: str) -> Customer:
     """Convert a legacy date using an explicitly supplied source convention."""
-    pattern = {"DD/MM/YYYY": "%d/%m/%Y", "MM/DD/YYYY": "%m/%d/%Y"}.get(source_date_format)
+    pattern = DATE_FORMATS.get(source_date_format)
     if pattern is None:
         raise ValueError(f"Unsupported legacy date format: {source_date_format!r}")
     try:
@@ -49,20 +48,26 @@ def convert_customer(source: LegacyCustomer, *, source_date_format: str) -> Cust
 
 def convert_account(source: LegacyAccount, *, mapping: dict[str, str] | None = None) -> Account:
     """Apply the approved mapping for legacy account type codes."""
-    account_type = (DEFAULT_ACCOUNT_MAPPING if mapping is None else mapping).get(source.type_code)
+    account_type = (DEMO_ACCOUNT_TYPES if mapping is None else mapping).get(source.type_code)
     if account_type is None:
         raise ValueError(f"Unknown legacy account type {source.type_code!r} for account {source.id}")
+    validate_account_type(account_type)
     return Account(source.id, source.customer_id, source.balance_paise, account_type)
 
 
-def convert_transaction(source: LegacyTransaction) -> Transaction:
-    """Convert a whole-rupee legacy amount and its direction to signed paise."""
-    if source.amount_rupees < 0:
+def convert_transaction(
+    source: LegacyTransaction, *, direction_signs: dict[str, int] | None = None, paise_per_unit: int = 100
+) -> Transaction:
+    """Convert an unsigned legacy amount to signed paise using the declared units and directions."""
+    if source.amount < 0:
         raise ValueError("Legacy amount must be unsigned")
-    signs = {"DEBIT": -1, "CREDIT": 1}
+    signs = DEMO_DIRECTION_SIGNS if direction_signs is None else direction_signs
     if source.direction not in signs:
         raise ValueError(f"Unknown legacy direction: {source.direction}")
-    return Transaction(source.id, source.account_id, source.amount_rupees * 100 * signs[source.direction])
+    amount = source.amount * paise_per_unit * signs[source.direction]
+    if not -(2**63) <= amount < 2**63:
+        raise ValueError(f"Transaction {source.id} exceeds the staging amount range")
+    return Transaction(source.id, source.account_id, amount)
 
 
 @dataclass(frozen=True)
@@ -83,10 +88,14 @@ class Discrepancy:
 
 def convert_records(source: LegacyRecords, *, account_type_mapping: dict[str, str] | None = None) -> Records:
     """Transform the legacy snapshot into the expected staging records."""
+    mapping = source.account_type_mapping if account_type_mapping is None else account_type_mapping
     return Records(
         customers=tuple(convert_customer(row, source_date_format=source.date_format) for row in source.customers),
-        accounts=tuple(convert_account(row, mapping=account_type_mapping) for row in source.accounts),
-        transactions=tuple(convert_transaction(row) for row in source.transactions),
+        accounts=tuple(convert_account(row, mapping=mapping) for row in source.accounts),
+        transactions=tuple(
+            convert_transaction(row, direction_signs=source.direction_signs, paise_per_unit=source.paise_per_unit)
+            for row in source.transactions
+        ),
     )
 
 
@@ -105,7 +114,7 @@ def create_staging() -> sqlite3.Connection:
             id TEXT NOT NULL PRIMARY KEY,
             customer_id TEXT NOT NULL REFERENCES customers(id),
             balance_paise INTEGER NOT NULL,
-            account_type TEXT NOT NULL CHECK (account_type IN ('SAVINGS', 'CURRENT'))
+            account_type TEXT NOT NULL CHECK (LENGTH(TRIM(account_type)) BETWEEN 1 AND 160)
         );
         CREATE TABLE transactions (
             id TEXT NOT NULL PRIMARY KEY,
@@ -180,7 +189,10 @@ def read_staging(database: sqlite3.Connection) -> Records:
 
 def reconcile(database: sqlite3.Connection, expected: Records) -> list[Discrepancy]:
     """Identify missing, unexpected, or changed records by their source IDs."""
-    actual = read_staging(database)
+    return compare_records(expected, read_staging(database))
+
+
+def compare_records(expected: Records, actual: Records) -> list[Discrepancy]:
     tables = (
         ("customers", Customer, expected.customers, actual.customers),
         ("accounts", Account, expected.accounts, actual.accounts),

@@ -78,7 +78,7 @@ def ask_ollama(trace: tuple[ToolResult, ...]) -> ToolCall | InvestigationSummary
     return parsed
 
 
-def propose_account_mappings(codes: tuple[str, ...]) -> tuple[MappingProposal, ...]:
+def propose_account_mappings(codes: tuple[str, ...], target_types: tuple[str, ...] = ACCOUNT_TYPES) -> tuple[MappingProposal, ...]:
     if not codes:
         return ()
 
@@ -91,7 +91,7 @@ def propose_account_mappings(codes: tuple[str, ...]) -> tuple[MappingProposal, .
                     "type": "object",
                     "properties": {
                         "source_code": {"type": "string", "enum": list(codes)},
-                        "target_type": {"enum": [*ACCOUNT_TYPES, None]},
+                        "target_type": {"enum": [*target_types, None]},
                         "reason": {"type": "string"},
                     },
                     "required": ["source_code", "target_type", "reason"],
@@ -110,22 +110,24 @@ def propose_account_mappings(codes: tuple[str, ...]) -> tuple[MappingProposal, .
         "Do not treat a proposal as approved. Use the output schema. "
     )
     result = request_ollama(instructions, {"observed_account_codes": codes}, schema)
-    return validate_proposals(result, codes)
+    return validate_proposals(result, codes, target_types)
 
 
-def request_ollama(instructions: str, data: dict, response_schema: dict) -> object:
+def request_ollama(
+    instructions: str, data: dict, response_schema: dict, *, token_limit: int = 256, timeout: int = 30
+) -> object:
     request = {
         "model": MODEL,
         "stream": False,
         "think": False,
         "format": response_schema,
-        "options": {"temperature": 0, "num_predict": 256},
+        "options": {"temperature": 0, "num_predict": token_limit},
         "messages": [
             {"role": "system", "content": instructions + json.dumps(response_schema)},
             {"role": "user", "content": json.dumps(data)},
         ],
     }
-    connection = HTTPConnection("127.0.0.1", 11434, timeout=30)
+    connection = HTTPConnection("127.0.0.1", 11434, timeout=timeout)
     try:
         connection.request("POST", "/api/chat", json.dumps(request), {"Content-Type": "application/json"})
         response = connection.getresponse()

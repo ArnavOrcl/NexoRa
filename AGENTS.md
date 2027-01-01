@@ -6,6 +6,7 @@
 - Build one small working slice at a time. Before expanding the scope, show what changed, walk through one example, and review the next slice with the user. Batch related commands for approval so the user can review them together.
 - Explain the input, decision, and output of each new component in plain language. Close each update with **Done** and **Planned ahead**, including any unverified work and pending approvals.
 - Keep the Python environment inside the repository at `.venv`. The user handles installations. Follow the agreed command approval process and use fictional data throughout the demo.
+- Keep bank-specific names, table and column names, code lists, date formats, and units in source profiles or fixtures. Shared migration, reconciliation, and agent logic should consume those settings and work with a second fictional bank without a code change.
 
 ## Agent design
 

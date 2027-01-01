@@ -9,7 +9,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from nexora.demo import DemoResult
-from nexora.migration import DEFAULT_ACCOUNT_MAPPING
+from nexora.migration import Account, Customer, Discrepancy, Records, Transaction
+from nexora.recovery import recommend_owner_correction
+from nexora.source import LegacyRecords
 
 HISTORY_PATH = Path(__file__).resolve().parents[1] / ".nexora" / "run-history.sqlite3"
 
@@ -57,22 +59,20 @@ def history_database(path: Path):
         yield database
 
 
-def record_run(
-    scenario: str, result: DemoResult, *, retry_approved: bool = False,
+def build_run_evidence(
+    result: DemoResult, *, retry_approved: bool = False,
     approved_mapping: dict[str, str] | None = None, manual_rules: dict[str, str] | None = None,
-    retry_of: str | None = None, path: Path = HISTORY_PATH,
-) -> RunSummary:
-    if retry_of is not None and (not retry_approved or result.after_retry is None):
-        raise ValueError("Only an executed, approved retry can link to another run")
-    summary = RunSummary(
-        uuid4().hex, datetime.now(timezone.utc).isoformat(timespec="microseconds"),
-        scenario, "blocked" if result.remaining else "passed", retry_of,
-    )
-    evidence = {
+) -> dict:
+    return {
         "mapping_mode": "custom" if manual_rules is not None else "approved" if approved_mapping is not None else "default",
         "approved_account_mapping": approved_mapping,
         "custom_rules": manual_rules,
-        "default_account_mapping": DEFAULT_ACCOUNT_MAPPING if approved_mapping is None and manual_rules is None else None,
+        "default_account_mapping": result.source.account_type_mapping if approved_mapping is None and manual_rules is None else None,
+        "bank_name": result.source.bank_name,
+        "transaction_unit": result.source.transaction_unit,
+        "paise_per_unit": result.source.paise_per_unit,
+        "direction_signs": result.source.direction_signs,
+        "staging_reference": result.staging_reference,
         "source_date_format": result.source.date_format,
         "initial_differences": [asdict(issue) for issue in result.initial],
         "investigation": asdict(result.investigation) if result.investigation is not None else None,
@@ -80,12 +80,72 @@ def record_run(
         "retry_recommendation": asdict(result.recommendation) if result.recommendation is not None else None,
         "retry_approved": retry_approved,
         "after_retry": [asdict(issue) for issue in result.after_retry] if result.after_retry is not None else None,
-        "staged": {
-            "customers": [row._asdict() for row in result.staged.customers],
-            "accounts": [row._asdict() for row in result.staged.accounts],
-            "transactions": [row._asdict() for row in result.staged.transactions],
-        },
+        "after_correction": [asdict(issue) for issue in result.after_correction] if result.after_correction is not None else None,
+        "correction_of": result.correction_of,
+        "expected": records_snapshot(result.expected),
+        "staged": records_snapshot(result.staged),
+        "staged_updated_at": result.staged_updated_at,
     }
+
+
+def records_snapshot(records: Records) -> dict:
+    return {
+        "customers": [row._asdict() for row in records.customers],
+        "accounts": [row._asdict() for row in records.accounts],
+        "transactions": [row._asdict() for row in records.transactions],
+    }
+
+
+def read_snapshot(snapshot: dict) -> Records:
+    return Records(
+        tuple(Customer(**row) for row in snapshot["customers"]),
+        tuple(Account(**row) for row in snapshot["accounts"]),
+        tuple(Transaction(**row) for row in snapshot["transactions"]),
+    )
+
+
+def prepare_owner_correction(run: SavedRun, source: LegacyRecords) -> tuple[DemoResult, Discrepancy]:
+    evidence = run.evidence
+    issues = [Discrepancy(**issue) for issue in evidence["initial_differences"]]
+    correction = recommend_owner_correction(issues)
+    reference = evidence.get("staging_reference")
+    if (
+        run.summary.scenario != "wrong-owner" or run.summary.status != "blocked" or correction is None
+        or not reference or evidence.get("bank_name") != source.bank_name
+        or evidence.get("after_correction") is not None
+    ):
+        raise ValueError("This saved run has no verified Oracle owner correction to approve.")
+    staged = read_snapshot(evidence["staged"])
+    if "expected" in evidence:
+        expected = read_snapshot(evidence["expected"])
+    else:
+        # Older reports stored only the staged rows. Their single verified mismatch identifies the expected change.
+        accounts = tuple(
+            account._replace(customer_id=correction.expected) if account.id == correction.record_id else account
+            for account in staged.accounts
+        )
+        expected = Records(staged.customers, accounts, staged.transactions)
+    if any(len(getattr(source, table)) != len(getattr(expected, table)) for table in ("customers", "accounts", "transactions")):
+        raise ValueError("Load the original source profile before approving this correction.")
+    return DemoResult(issues, None, expected, staged, source, staging_reference=reference), correction
+
+
+def record_run(
+    scenario: str, result: DemoResult, *, retry_approved: bool = False,
+    approved_mapping: dict[str, str] | None = None, manual_rules: dict[str, str] | None = None,
+    retry_of: str | None = None, path: Path = HISTORY_PATH, archived_in_oracle: bool | None = None,
+) -> RunSummary:
+    if retry_of is not None and (not retry_approved or result.after_retry is None):
+        raise ValueError("Only an executed, approved retry can link to another run")
+    summary = RunSummary(
+        uuid4().hex, datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+        scenario, "blocked" if result.remaining else "passed", retry_of,
+    )
+    evidence = build_run_evidence(
+        result, retry_approved=retry_approved, approved_mapping=approved_mapping, manual_rules=manual_rules,
+    )
+    if archived_in_oracle is not None:
+        evidence["archived_in_oracle"] = archived_in_oracle
     with history_database(path) as database:
         database.execute(
             "INSERT INTO runs (id, completed_at, scenario, status, evidence) VALUES (?, ?, ?, ?, ?)",

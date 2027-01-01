@@ -1,0 +1,21 @@
+{
+  "bank_name": "Cedar Demo Bank",
+  "date_format": "MM/DD/YYYY",
+  "account_type_mapping": {"RET": "RETAIL_SAVINGS", "BIZ": "BUSINESS_CURRENT"},
+  "transaction": {
+    "source_unit": "paise",
+    "paise_per_unit": 1,
+    "direction_signs": {"OUT": -1, "IN": 1}
+  },
+  "tables": {
+    "customers": {"name": "client_registry", "columns": {
+      "id": "client_no", "name": "display_label", "date_of_birth": "dob_us"
+    }},
+    "accounts": {"name": "deposit_products", "columns": {
+      "id": "deposit_no", "customer_id": "holder_no", "balance_paise": "ledger_balance_minor", "type_code": "product_key"
+    }},
+    "transactions": {"name": "ledger_postings", "columns": {
+      "id": "posting_no", "account_id": "deposit_no", "amount": "movement_minor", "direction": "movement_code"
+    }}
+  }
+}
