@@ -1,6 +1,8 @@
 """Read legacy records in their source format."""
 
+import re
 from dataclasses import dataclass, field
+from decimal import Decimal
 from json import load
 from pathlib import Path
 from typing import NamedTuple, TypeVar
@@ -8,6 +10,7 @@ from typing import NamedTuple, TypeVar
 DEMO_ACCOUNT_TYPES = {"SAV": "SAVINGS", "CUR": "CURRENT"}
 DEMO_DIRECTION_SIGNS = {"DEBIT": -1, "CREDIT": 1}
 DATE_FORMATS = {"DD/MM/YYYY": "%d/%m/%Y", "MM/DD/YYYY": "%m/%d/%Y", "YYYY-MM-DD": "%Y-%m-%d"}
+DECIMAL_TEXT = re.compile(r"[+-]?\d{1,40}(?:\.\d{1,40})?", flags=re.ASCII)
 
 
 class LegacyCustomer(NamedTuple):
@@ -19,14 +22,14 @@ class LegacyCustomer(NamedTuple):
 class LegacyAccount(NamedTuple):
     id: str
     customer_id: str
-    balance_paise: int
+    balance_paise: int | str
     type_code: str
 
 
 class LegacyTransaction(NamedTuple):
     id: str
     account_id: str
-    amount: int
+    amount: int | str
     direction: str
 
 
@@ -45,6 +48,10 @@ class LegacyRecords:
     paise_per_unit: int = 100
     transaction_unit: str = "rupees"
     source_columns: dict[str, dict[str, str]] = field(default_factory=dict)
+    account_type_descriptions: dict[str, str] = field(default_factory=dict)
+    currency_code: str = "INR"
+    minor_unit: str = "paise"
+    balance_minor_units_per_unit: int = 1
 
 
 def read_demo_source() -> LegacyRecords:
@@ -64,6 +71,7 @@ def read_demo_source() -> LegacyRecords:
         ),
         date_format="DD/MM/YYYY",
         bank_name="HBFDI Bank",
+        account_type_descriptions={"SAVINGS": "Savings deposit", "CURRENT": "Current or checking account"},
     )
 
 
@@ -80,18 +88,27 @@ def load_source_profile(path: Path) -> dict:
 def records_from_profile(profile: dict, *, data: dict | None = None) -> LegacyRecords:
     bank_name = require_text(profile.get("bank_name"), "bank_name")
     date_format = require_text(profile.get("date_format"), "date_format")
-    if date_format not in DATE_FORMATS:
-        raise ValueError(f"Unsupported legacy date format: {date_format!r}")
+    legacy_date_pattern(date_format)
     account_types = require_object(profile.get("account_type_mapping"), "account_type_mapping")
     for code, target in account_types.items():
         require_text(code, "account type source code")
         require_text(target, f"staging type for {code}")
+    descriptions = require_object(profile.get("account_type_descriptions", {}), "account_type_descriptions")
+    for target, description in descriptions.items():
+        require_text(target, "account type")
+        require_text(description, f"description for {target}")
 
     transaction = require_object(profile.get("transaction"), "transaction")
     unit = require_text(transaction.get("source_unit"), "transaction.source_unit")
-    scale = transaction.get("paise_per_unit")
+    scale = transaction.get("minor_units_per_source_unit", transaction.get("paise_per_unit"))
     if type(scale) is not int or scale < 1:
-        raise ValueError("transaction.paise_per_unit must be a positive whole number")
+        raise ValueError("transaction.minor_units_per_source_unit must be a positive whole number")
+    currency = require_object(profile.get("currency", {"code": "INR", "minor_unit": "paise"}), "currency")
+    currency_code = require_text(currency.get("code"), "currency.code")
+    minor_unit = require_text(currency.get("minor_unit"), "currency.minor_unit")
+    balance_scale = currency.get("balance_minor_units_per_source_unit", 1)
+    if type(balance_scale) is not int or balance_scale < 1:
+        raise ValueError("currency.balance_minor_units_per_source_unit must be a positive whole number")
     signs = require_object(transaction.get("direction_signs"), "transaction.direction_signs")
     if not signs or any(not code.strip() or type(sign) is not int or sign not in (-1, 1) for code, sign in signs.items()):
         raise ValueError("transaction.direction_signs must map nonempty codes to -1 or 1")
@@ -106,7 +123,16 @@ def records_from_profile(profile: dict, *, data: dict | None = None) -> LegacyRe
         date_format=date_format, bank_name=bank_name, account_type_mapping=account_types,
         direction_signs=signs, paise_per_unit=scale, transaction_unit=unit,
         source_columns={name: tables[name]["columns"] for name in ("customers", "accounts", "transactions")},
+        account_type_descriptions=descriptions, currency_code=currency_code, minor_unit=minor_unit,
+        balance_minor_units_per_unit=balance_scale,
     )
+
+
+def legacy_date_pattern(date_format: str) -> str:
+    pattern = DATE_FORMATS.get(date_format, date_format)
+    if "%Y" not in pattern or "%d" not in pattern or not any(month in pattern for month in ("%m", "%b", "%B")):
+        raise ValueError(f"Unsupported legacy date format: {date_format!r}")
+    return pattern
 
 
 def require_object(value: object, label: str) -> dict:
@@ -136,11 +162,13 @@ def read_profile_table(tables: dict, data: dict, entity: str, row_type: type[Leg
             missing = ", ".join(attribute for attribute in attributes if attribute not in raw)
             raise ValueError(f"{label} is missing source columns: {missing}")
         values = [raw[attribute] for attribute in attributes]
-        for field_name, value in zip(row_type._fields, values):
+        for index, (field_name, value) in enumerate(zip(row_type._fields, values, strict=True)):
             field_label = f"{label} {columns[field_name]}"
             if field_name in ("amount", "balance_paise"):
-                if type(value) is not int or not -(2**63) <= value < 2**63:
-                    raise ValueError(f"{field_label} must be a signed 64-bit whole number")
+                if isinstance(value, Decimal):
+                    values[index] = str(value)
+                elif type(value) is not int and not (isinstance(value, str) and DECIMAL_TEXT.fullmatch(value)):
+                    raise ValueError(f"{field_label} must be an integer or exact decimal")
             else:
                 require_text(value, field_label)
         rows.append(row_type(*values))

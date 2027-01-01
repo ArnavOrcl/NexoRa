@@ -19,11 +19,10 @@ from nexora.history_view import render_history, render_saved_run
 from nexora.investigation import Investigation, ToolResult
 from nexora.layout import workspace_sidebar
 from nexora.manual import COLUMN_RULES, RULE_LABELS, build_manual_records, default_manual_rules, legacy_value
-from nexora.mapping import ACCOUNT_TYPES, MAX_ACCOUNT_TYPE_LENGTH, MappingProposal, source_account_codes, target_account_types, validate_approved_mappings
+from nexora.mapping import MAX_ACCOUNT_TYPE_LENGTH, MappingProposal, source_account_codes, target_account_types, validate_approved_mappings
 from nexora.migration import Discrepancy, Records, convert_transaction
 from nexora.mysql_source import read_mysql_source
 from nexora.oracle_staging import ORACLE_LOAD_STATEMENTS, UPDATE_OWNER, OracleStaging, archive_oracle_report
-from nexora.recovery import recommend_owner_correction
 from nexora.ollama import MODEL, ask_ollama, propose_account_mappings
 from nexora.source import (
     LegacyAccount, LegacyCustomer, LegacyRecords, LegacyTransaction, load_source_profile, read_demo_source, read_source_profile,
@@ -71,16 +70,16 @@ FIELD_LABELS = {
     "record": "Whether the row exists",
     "customer_id": "Customer who owns the account",
     "account_id": "Linked account",
-    "balance_paise": "Account balance (paise)",
-    "amount_paise": "Transaction amount (paise)",
+    "balance_paise": "Account balance (minor units)",
+    "amount_paise": "Transaction amount (minor units)",
     "name": "Customer name",
 }
 
 
 STAGING_COLUMNS = {
     "customers": ("Customer ID", "Name", "Date of birth"),
-    "accounts": ("Account ID", "Customer ID", "Balance (paise)", "Account type"),
-    "transactions": ("Transaction ID", "Account ID", "Amount (paise)"),
+    "accounts": ("Account ID", "Customer ID", "Balance (minor units)", "Account type"),
+    "transactions": ("Transaction ID", "Account ID", "Amount (minor units)"),
 }
 
 
@@ -253,8 +252,14 @@ def approved_mapping_from_form(data: dict[str, list[str]], source: LegacyRecords
     if data.get("reviewed_mappings") != ["1"] or any(len(values) != 1 for values in fields.values()):
         raise ValueError("Approve one staging type per account code")
     mapping = {code: values[0].strip() for code, values in fields.items()}
-    mapping = {code: target.upper() if target.upper() in ACCOUNT_TYPES else target for code, target in mapping.items()}
-    validate_approved_mappings(mapping, source or read_demo_source())
+    source = source or read_demo_source()
+    target_types = target_account_types(source)
+    canonical = {target.casefold(): target for target in target_types}
+    mapping = {
+        code: target if target in target_types else canonical.get(target.casefold(), target)
+        for code, target in mapping.items()
+    }
+    validate_approved_mappings(mapping, source)
     return mapping
 
 
@@ -459,6 +464,7 @@ def oracle_migration_preview(
         '<header class="oracle-preview-header">'
         '<h2 id="oracle-preview-title" tabindex="-1">Preview migration</h2>'
         '<dl class="oracle-preview-meta"><div><dt>Destination</dt><dd>Oracle staging</dd></div>'
+        f'<div><dt>Currency</dt><dd>{escape(approval.source.currency_code)}</dd></div>'
         f'<div><dt>Scenario</dt><dd>{scenario}</dd></div><div><dt>Mappings</dt><dd>{mode}</dd></div></dl>'
         '</header>'
         + (f'<p class="oracle-preview-note">{note}</p>' if note else "")
@@ -479,9 +485,10 @@ def result_action(
     run_id: str | None = None,
 ) -> str:
     if result.after_correction is not None:
+        destination = "Oracle staging" if result.staging_reference else "The saved SQLite snapshot"
         return (
             '<aside class="review-action retry-outcome"><h3>Owner correction verified</h3>'
-            f'<p class="history-links">Oracle was updated and reconciliation found no differences. '
+            f'<p class="history-links">{destination} was corrected and reconciliation found no differences. '
             f'<a href="/history/{escape(result.correction_of or "")}">Original blocked run</a></p></aside>'
         )
     if result.after_retry is not None:
@@ -503,15 +510,19 @@ def result_action(
             f'{inputs}<button>Approve retry in demo</button>'
             '<span class="form-progress" role="status"></span></form></aside>'
         )
-    correction = recommend_owner_correction(result.remaining)
-    if correction is not None and result.staging_reference is not None and run_id is not None:
+    correction = result.investigation.owner_correction if result.investigation is not None else None
+    if correction is not None and result.remaining == [correction] and run_id is not None:
+        sql = (
+            '<details><summary>Oracle SQL</summary>'
+            f'<pre class="history-data"><code>{escape(UPDATE_OWNER)}</code></pre></details>'
+            if result.staging_reference else ""
+        )
         return (
-            '<aside class="review-action needs-review"><div><h3>Suggested owner correction</h3>'
+            '<aside class="review-action needs-review"><div><h3>AI-proposed owner correction</h3>'
             f'<p>Account <code>{escape(correction.record_id)}</code> · '
             f'<code>{escape(str(correction.actual))}</code> → <code>{escape(str(correction.expected))}</code></p>'
             '<p>NexoRA verifies the staged owner before applying the change and reruns reconciliation afterward.</p>'
-            '<details><summary>Oracle SQL</summary>'
-            f'<pre class="history-data"><code>{escape(UPDATE_OWNER)}</code></pre></details></div>'
+            f'{sql}</div>'
             '<form class="form-actions" action="/correct-owner#results" method="post">'
             f'<input type="hidden" name="original_run_id" value="{escape(run_id)}">'
             '<button>Approve correction and apply</button><span class="form-progress" role="status"></span></form></aside>'
@@ -541,8 +552,8 @@ def orchestration_map(
         "reconcile": ("≡", "Reconcile staging", "Compare staged values."),
         "investigate": ("🤖", "Investigate discrepancies", f"Recovery agent · {MODEL}"),
         "retry": ("↻", "Apply approved retry", "Migration engine"),
-        "verify-owner": ("≡", "Verify staged owner", "Oracle reconciliation"),
-        "apply-owner": ("↻", "Apply approved correction", "Oracle staging"),
+        "verify-owner": ("≡", "Verify staged owner", f"{database} reconciliation"),
+        "apply-owner": ("↻", "Apply approved correction", f"{database} staging"),
         "recheck": ("✓", "Recheck staging", "Reconciliation checks"),
         "archive": ("▤", "Archive report in Oracle", "Save the run report."),
         "review": ("!", "Review blocked run", "Check the findings and available actions."),
@@ -638,11 +649,12 @@ def render_page(
             converted = convert_transaction(
                 legacy, direction_signs=source.direction_signs, paise_per_unit=source.paise_per_unit,
             )
-            amount = f"{converted.amount_paise:,} paise"
+            amount = f"{converted.amount_paise:,} {source.minor_unit}"
         except ValueError:
             amount = "Needs review"
+        legacy_amount = f"{legacy.amount:,}" if isinstance(legacy.amount, int) else escape(legacy.amount)
         previews.append(
-            f'<tr><td>{escape(legacy.id)}</td><td>{legacy.amount:,} {escape(source.transaction_unit)}</td>'
+            f'<tr><td>{escape(legacy.id)}</td><td>{legacy_amount} {escape(source.transaction_unit)}</td>'
             f'<td>{escape(legacy.direction)}</td><td>{amount}</td></tr>'
         )
     conversions = "".join(previews) or '<tr><td colspan="4">No source transactions.</td></tr>'
@@ -750,7 +762,7 @@ def render_page(
   {staging_preview(result)}
   <section class="panel" id="conversions" aria-label="Transaction conversion rules">
     <h2>Transaction conversion preview</h2>
-    <p class="section-note">Source amounts become signed paise using the bank profile's units and direction codes.</p>
+    <p class="section-note">Staging currency {escape(source.currency_code)}. Amounts use {escape(source.minor_unit)}.</p>
     <div class="table-scroll"><table>
       <thead><tr><th>Transaction</th><th>Legacy amount</th><th>Direction</th><th>Expected staging amount</th></tr></thead>
       <tbody>{conversions}</tbody>
@@ -1120,7 +1132,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
         self, scenario: str, source: LegacyRecords, approved_mapping: dict[str, str] | None,
         manual_values: dict[str, str] | None, *, streaming: bool, approve_retry: bool = False, retry_of: str | None = None,
     ) -> None:
-        investigator = ask_ollama if self.ai_enabled and (self.oracle_staging or manual_values is None) else None
+        investigator = ask_ollama if self.ai_enabled else None
         try:
             if streaming:
                 self.start_stream()
@@ -1159,8 +1171,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
 
     def send_owner_correction(self, data: dict[str, list[str]], *, streaming: bool) -> None:
         ids = data.get("original_run_id", [])
-        if not self.oracle_staging or len(ids) != 1 or len(ids[0]) != 32:
-            self.send_error(400, "Select a saved Oracle run to approve an owner correction")
+        if len(ids) != 1 or len(ids[0]) != 32:
+            self.send_form_error("Select a saved run to approve an owner correction.", streaming)
             return
         try:
             if streaming:
@@ -1170,19 +1182,25 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 if original is None:
                     raise ValueError("The original saved run is unavailable")
                 result, correction = prepare_owner_correction(original, self.source_records())
-                with closing(OracleStaging(initialize=self.setup_staging, reference=result.staging_reference)) as staging:
-                    staged = staging.apply_owner_correction(
-                        result.expected, correction, original.summary.id,
-                        on_stage=(lambda stage: self.send_update(stage=stage)) if streaming else (lambda stage: None),
-                    )
-                    updated_at = staging.updated_at
+                if bool(result.staging_reference) != self.oracle_staging:
+                    raise ValueError("Open this run in its original staging mode before applying the correction.")
+                on_stage = (lambda stage: self.send_update(stage=stage)) if streaming else (lambda stage: None)
+                if result.staging_reference is not None:
+                    with closing(OracleStaging(initialize=self.setup_staging, reference=result.staging_reference)) as staging:
+                        staged = staging.apply_owner_correction(result.expected, correction, original.summary.id, on_stage=on_stage)
+                        updated_at = staging.updated_at
+                else:
+                    with closing(SQLiteStaging()) as staging:
+                        staging.load(result.staged)
+                        staged = staging.apply_owner_correction(result.expected, correction, on_stage=on_stage)
+                    updated_at = None
             except (BrokenPipeError, ConnectionResetError):
                 return
             except ValueError as error:
                 self.send_run_error(str(error), streaming)
                 return
             except Exception:
-                self.send_run_error("Oracle could not apply and archive the owner correction. Check the staging schema and try again.", streaming)
+                self.send_run_error("Staging could not apply and verify the owner correction.", streaming)
                 return
             corrected = replace(
                 result, staged=staged, after_correction=[], correction_of=original.summary.id, staged_updated_at=updated_at,
@@ -1205,7 +1223,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
     ) -> str:
         archived_in_oracle = None
         if result.after_correction is not None:
-            archived_in_oracle = True
+            if result.staging_reference is not None:
+                archived_in_oracle = True
         elif result.staging_reference is not None:
             if streaming:
                 self.send_update(stage="archive")
@@ -1245,7 +1264,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
             if streaming:
                 self.send_update(stage="propose-mappings")
             try:
-                proposals = propose_account_mappings(codes, target_account_types(source))
+                proposals = propose_account_mappings(codes, target_account_types(source), source.account_type_descriptions)
             except (OSError, ValueError):
                 page = render_page(
                     scenario, ai_enabled=True,

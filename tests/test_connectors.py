@@ -11,7 +11,8 @@ from urllib.parse import urlencode
 
 from nexora.demo import run_demo
 from nexora.database_config import database_settings, required_setting
-from nexora.history import RunSummary
+from nexora.history import RunSummary, read_run, record_run
+from nexora.investigation import InvestigationSummary, OwnerProposal, ToolCall
 from nexora.migration import Discrepancy, convert_records
 from nexora.mysql_source import read_mysql_source
 from nexora.oracle_schema import EXPECTED_PRIMARY_KEYS, REQUIRED_COLUMNS, ensure_oracle_schema
@@ -20,7 +21,7 @@ from nexora.oracle_staging import (
     UPDATE_OWNER, OracleStaging, archive_oracle_report,
 )
 from nexora.review import ReviewHandler, render_page
-from nexora.source import load_source_profile, read_demo_source
+from nexora.source import load_source_profile, read_demo_source, read_source_profile
 from nexora.staging import SQLiteStaging
 
 
@@ -312,10 +313,54 @@ class OracleWebFlowTests(unittest.TestCase):
     def test_oracle_wrong_owner_shows_correction_and_bound_sql_before_approval(self):
         stage = SQLiteStaging()
         stage.reference = "test-oracle-run"
-        blocked = run_demo("wrong-owner", staging_factory=lambda: stage)
+        decisions = iter((
+            ToolCall("reconciliation"), ToolCall("source_relationships", "A001"),
+            InvestigationSummary("Verified source owner", (1, 2), OwnerProposal("A001", "C001")),
+        ))
+        blocked = run_demo("wrong-owner", staging_factory=lambda: stage, investigator=lambda trace: next(decisions))
         page = render_page("wrong-owner", blocked, oracle_staging=True, run_id="local-id")
 
         self.assertIn("Approve correction and apply", page)
         self.assertIn('data-stage="review" data-awaiting aria-current="step"', page)
         self.assertIn('name="original_run_id" value="local-id"', page)
         self.assertIn(UPDATE_OWNER, page)
+
+    @patch("nexora.ollama.request_ollama")
+    def test_sqlite_owner_correction_uses_verified_northbridge_proposal(self, model):
+        from nexora.ollama import ask_ollama
+
+        source = read_source_profile(Path(__file__).resolve().parents[1] / "examples" / "northbridge-bank.json")
+        mappings = source.account_type_mapping | {"X17": "XTREME"}
+
+        def investigate_owner(customer_id):
+            model.side_effect = [
+                {"action": "reconciliation"},
+                {"action": "source_relationships", "account_id": "F-014"},
+                {"action": "summarize", "evidence_steps": [1, 2],
+                 "owner_proposal": {"account_id": "F-014", "customer_id": customer_id}},
+            ]
+            return run_demo("wrong-owner", source_reader=lambda: source, approved_account_mapping=mappings, investigator=ask_ollama)
+
+        rejected = investigate_owner("M-88")
+        self.assertIsNone(rejected.investigation.owner_correction)
+        self.assertNotIn("Approve correction and apply", render_page("wrong-owner", rejected, run_id="blocked-id"))
+        blocked = investigate_owner("M-42")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "history.sqlite3"
+            original = record_run("wrong-owner", blocked, approved_mapping=mappings, path=path)
+            handler = object.__new__(ReviewHandler)
+            handler.oracle_staging = False
+            handler.configured_source = source
+            handler.send_page = Mock()
+            with (
+                patch("nexora.review.read_run", side_effect=lambda run_id: read_run(run_id, path=path)),
+                patch("nexora.review.record_run", side_effect=lambda *args, **kwargs: record_run(*args, **kwargs, path=path)) as save,
+                patch("nexora.review.OracleStaging") as oracle,
+            ):
+                handler.send_owner_correction({"original_run_id": [original.id]}, streaming=False)
+            oracle.assert_not_called()
+            corrected = save.call_args.args[1]
+            self.assertEqual(corrected.remaining, [])
+            self.assertEqual(corrected.staged.accounts[0].customer_id, "M-42")
+            self.assertEqual(corrected.staged.accounts[-1].account_type, "XTREME")
+            self.assertIn("Owner correction verified", handler.send_page.call_args.args[0])

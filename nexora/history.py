@@ -9,7 +9,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from nexora.demo import DemoResult
-from nexora.migration import Account, Customer, Discrepancy, Records, Transaction
+from nexora.investigation import Investigation, ToolCall, ToolResult
+from nexora.migration import Account, Customer, Discrepancy, Records, Transaction, compare_records
 from nexora.recovery import recommend_owner_correction
 from nexora.source import LegacyRecords
 
@@ -71,6 +72,9 @@ def build_run_evidence(
         "bank_name": result.source.bank_name,
         "transaction_unit": result.source.transaction_unit,
         "paise_per_unit": result.source.paise_per_unit,
+        "currency_code": result.source.currency_code,
+        "minor_unit": result.source.minor_unit,
+        "balance_minor_units_per_source_unit": result.source.balance_minor_units_per_unit,
         "direction_signs": result.source.direction_signs,
         "staging_reference": result.staging_reference,
         "source_date_format": result.source.date_format,
@@ -109,25 +113,25 @@ def prepare_owner_correction(run: SavedRun, source: LegacyRecords) -> tuple[Demo
     issues = [Discrepancy(**issue) for issue in evidence["initial_differences"]]
     correction = recommend_owner_correction(issues)
     reference = evidence.get("staging_reference")
+    investigation = evidence.get("investigation") or {}
     if (
-        run.summary.scenario != "wrong-owner" or run.summary.status != "blocked" or correction is None
-        or not reference or evidence.get("bank_name") != source.bank_name
+        run.summary.status != "blocked" or correction is None or evidence.get("bank_name") != source.bank_name
+        or investigation.get("owner_correction") != asdict(correction) or "expected" not in evidence
         or evidence.get("after_correction") is not None
     ):
-        raise ValueError("This saved run has no verified Oracle owner correction to approve.")
+        raise ValueError("This saved run has no verified AI owner correction to approve.")
     staged = read_snapshot(evidence["staged"])
-    if "expected" in evidence:
-        expected = read_snapshot(evidence["expected"])
-    else:
-        # Older reports stored only the staged rows. Their single verified mismatch identifies the expected change.
-        accounts = tuple(
-            account._replace(customer_id=correction.expected) if account.id == correction.record_id else account
-            for account in staged.accounts
-        )
-        expected = Records(staged.customers, accounts, staged.transactions)
+    expected = read_snapshot(evidence["expected"])
+    if compare_records(expected, staged) != [correction]:
+        raise ValueError("The saved staging snapshot no longer matches the AI proposal.")
     if any(len(getattr(source, table)) != len(getattr(expected, table)) for table in ("customers", "accounts", "transactions")):
         raise ValueError("Load the original source profile before approving this correction.")
-    return DemoResult(issues, None, expected, staged, source, staging_reference=reference), correction
+    restored = Investigation(
+        investigation["explanation"], tuple(investigation["evidence_steps"]),
+        tuple(ToolResult(ToolCall(**item["call"]), item["data"]) for item in investigation["trace"]),
+        correction,
+    )
+    return DemoResult(issues, None, expected, staged, source, investigation=restored, staging_reference=reference), correction
 
 
 def record_run(

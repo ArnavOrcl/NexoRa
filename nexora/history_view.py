@@ -79,6 +79,8 @@ def differences(issues: list[dict], empty_message: str) -> str:
 def mapping_panel(evidence: dict) -> str:
     manual = evidence["custom_rules"]
     parts = [f'<p class="section-note">Declared source date format: {escape(evidence["source_date_format"])}</p>']
+    if evidence.get("currency_code") and evidence.get("minor_unit"):
+        parts.append(f'<p class="section-note">Currency {escape(evidence["currency_code"])} · {escape(evidence["minor_unit"])}</p>')
     if manual is not None:
         rows = []
         for table, columns in COLUMN_RULES.items():

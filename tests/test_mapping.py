@@ -1,16 +1,39 @@
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 from nexora.demo import run_demo
 from nexora.manual import build_manual_records, default_manual_rules
-from nexora.mapping import MappingProposal
+from nexora.mapping import MappingProposal, source_account_codes, target_account_types
 from nexora.ollama import propose_account_mappings
 from nexora.review import ReviewHandler, approved_mapping_from_form, render_page
-from nexora.source import read_demo_source
+from nexora.source import read_demo_source, read_source_profile
 
 
 class MappingAgentTests(unittest.TestCase):
+    @patch("nexora.ollama.request_ollama")
+    def test_northbridge_proposals_receive_only_profile_categories_and_observed_codes(self, request):
+        source = read_source_profile(Path(__file__).resolve().parents[1] / "examples" / "northbridge-bank.json")
+        codes = source_account_codes(source)
+        request.return_value = {"proposals": [
+            {"source_code": code, "target_type": None, "reason": "Confirm with the source owner."}
+            for code in codes
+        ]}
+
+        proposals = propose_account_mappings(codes, target_account_types(source), source.account_type_descriptions)
+
+        self.assertEqual([proposal.source_code for proposal in proposals], ["ESC", "OPR", "X17"])
+        self.assertEqual(request.call_args.args[1], {
+            "observed_account_codes": ("ESC", "OPR", "X17"),
+            "target_account_types": source.account_type_descriptions,
+        })
+        self.assertNotIn("SAVINGS", repr(request.call_args))
+        self.assertNotIn("CURRENT", repr(request.call_args))
+        result = run_demo("clean", source_reader=lambda: source)
+        self.assertEqual(result.remaining, [])
+        self.assertEqual(result.staged.transactions[0].amount_paise, -1825)
+
     @patch("nexora.ollama.request_ollama")
     def test_proposes_mapping_and_flags_an_unclear_code(self, request):
         request.return_value = {"proposals": [
@@ -18,10 +41,12 @@ class MappingAgentTests(unittest.TestCase):
             {"source_code": "ZZZ", "target_type": None, "reason": "Confirm the source meaning with a reviewer."},
         ]}
 
-        proposals = propose_account_mappings(("SAV", "ZZZ"))
+        proposals = propose_account_mappings(("SAV", "ZZZ"), ("SAVINGS",), {"SAVINGS": "Savings deposit"})
 
         self.assertEqual([proposal.target_type for proposal in proposals], ["SAVINGS", None])
-        self.assertEqual(request.call_args.args[1], {"observed_account_codes": ("SAV", "ZZZ")})
+        self.assertEqual(request.call_args.args[1], {
+            "observed_account_codes": ("SAV", "ZZZ"), "target_account_types": {"SAVINGS": "Savings deposit"},
+        })
 
     @patch("nexora.ollama.request_ollama")
     def test_rejects_an_invented_source_code(self, request):
@@ -30,7 +55,7 @@ class MappingAgentTests(unittest.TestCase):
         ]}
 
         with self.assertRaisesRegex(ValueError, "unknown or repeated source code"):
-            propose_account_mappings(("CUR",))
+            propose_account_mappings(("CUR",), ("CURRENT",))
 
     def test_migration_requires_complete_approval_for_a_new_code(self):
         demo = read_demo_source()

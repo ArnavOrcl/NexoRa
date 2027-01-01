@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from nexora.demo import run_demo
+from nexora.history import build_run_evidence
 from nexora.migration import (
     Discrepancy,
     convert_account,
@@ -88,18 +89,22 @@ class SourceReaderTests(unittest.TestCase):
 
         self.assertEqual(clean.staged.customers[0].id, "P17")
         self.assertEqual(clean.staged.customers[0].date_of_birth, "1991-07-18")
-        self.assertEqual(clean.staged.accounts[0].account_type, "SAVINGS")
+        self.assertEqual(clean.staged.accounts[0].account_type, "Reserve")
+        self.assertEqual(clean.staged.accounts[0].balance_paise, 85000)
         self.assertEqual(clean.staged.transactions[0].amount_paise, -425)
         self.assertEqual(retried.recommendation.account_id, "D17")
         self.assertEqual(retried.staged, clean.staged)
+        evidence = build_run_evidence(retried, retry_approved=True)
+        self.assertEqual((evidence["currency_code"], evidence["minor_unit"]), ("EUR", "cents"))
 
         page = render_page(source=source, manual_values={})
         self.assertIn("Harbor Demo Bank", page)
         self.assertIn("party_key", page)
         self.assertIn("amount_minor + flow", page)
-        self.assertIn("425 paise + OUT", staging_comparison("transactions", clean))
+        self.assertIn("4.25 euros + OUT", staging_comparison("transactions", clean))
+        self.assertIn("-425 cents", page)
         self.assertEqual(approved_mapping_from_form({
-            "reviewed_mappings": ["1"], "mapping_SV": ["SAVINGS"], "mapping_DDA": ["CURRENT"],
+            "reviewed_mappings": ["1"], "mapping_SV": ["reserve"], "mapping_DDA": ["Operating"],
         }, source), source.account_type_mapping)
 
     def test_retry_and_reconciliation_use_one_snapshot_from_the_supplied_reader(self):

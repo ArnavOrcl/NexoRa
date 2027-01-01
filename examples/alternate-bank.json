@@ -1,10 +1,12 @@
 {
   "bank_name": "Harbor Demo Bank",
-  "date_format": "YYYY-MM-DD",
-  "account_type_mapping": {"SV": "SAVINGS", "DDA": "CURRENT"},
+  "date_format": "%Y.%m.%d",
+  "account_type_mapping": {"SV": "Reserve", "DDA": "Operating"},
+  "account_type_descriptions": {"Reserve": "Held for reserves", "Operating": "Day-to-day operating funds"},
+  "currency": {"code": "EUR", "minor_unit": "cents", "balance_minor_units_per_source_unit": 100},
   "transaction": {
-    "source_unit": "paise",
-    "paise_per_unit": 1,
+    "source_unit": "euros",
+    "minor_units_per_source_unit": 100,
     "direction_signs": {"OUT": -1, "IN": 1}
   },
   "tables": {
@@ -20,16 +22,16 @@
   },
   "data": {
     "party_master": [
-      {"party_key": "P17", "display_name": "Sample Customer A", "birth_iso": "1991-07-18"},
-      {"party_key": "P42", "display_name": "Sample Customer B", "birth_iso": "1989-02-20"}
+      {"party_key": "P17", "display_name": "Sample Customer A", "birth_iso": "1991.07.18"},
+      {"party_key": "P42", "display_name": "Sample Customer B", "birth_iso": "1989.02.20"}
     ],
     "deposit_book": [
-      {"deposit_ref": "D17", "holder_key": "P17", "balance_minor": 85000, "product": "SV"},
-      {"deposit_ref": "D42", "holder_key": "P42", "balance_minor": 90000, "product": "DDA"}
+      {"deposit_ref": "D17", "holder_key": "P17", "balance_minor": "850.00", "product": "SV"},
+      {"deposit_ref": "D42", "holder_key": "P42", "balance_minor": "900.00", "product": "DDA"}
     ],
     "posting_log": [
-      {"posting_ref": "POST-1", "deposit_ref": "D17", "amount_minor": 425, "flow": "OUT"},
-      {"posting_ref": "POST-2", "deposit_ref": "D42", "amount_minor": 1200, "flow": "IN"}
+      {"posting_ref": "POST-1", "deposit_ref": "D17", "amount_minor": "4.25", "flow": "OUT"},
+      {"posting_ref": "POST-2", "deposit_ref": "D42", "amount_minor": "12.00", "flow": "IN"}
     ]
   }
 }

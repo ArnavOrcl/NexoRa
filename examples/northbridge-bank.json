@@ -1,0 +1,54 @@
+{
+  "bank_name": "Northbridge Cooperative Bank",
+  "date_format": "%Y/%m/%d",
+  "account_type_mapping": {
+    "ESC": "Trust Holding",
+    "OPR": "Operating Ledger",
+    "X17": "Internal Clearing"
+  },
+  "account_type_descriptions": {
+    "Trust Holding": "Holds funds in escrow until agreed conditions are met.",
+    "Operating Ledger": "Handles day-to-day payments and receipts for an organization.",
+    "Internal Clearing": "Temporarily holds funds while the bank settles internal postings."
+  },
+  "currency": {
+    "code": "GBP",
+    "minor_unit": "pence",
+    "balance_minor_units_per_source_unit": 100
+  },
+  "transaction": {
+    "source_unit": "pounds",
+    "minor_units_per_source_unit": 100,
+    "direction_signs": {"PAY_OUT": -1, "PAY_IN": 1}
+  },
+  "tables": {
+    "customers": {
+      "name": "member_register",
+      "columns": {"id": "member_number", "name": "registered_name", "date_of_birth": "birth_recorded"}
+    },
+    "accounts": {
+      "name": "fund_register",
+      "columns": {"id": "fund_number", "customer_id": "member_number", "balance_paise": "book_balance", "type_code": "fund_class"}
+    },
+    "transactions": {
+      "name": "cash_journal",
+      "columns": {"id": "journal_reference", "account_id": "fund_number", "amount": "posting_value", "direction": "movement_code"}
+    }
+  },
+  "data": {
+    "member_register": [
+      {"member_number": "M-42", "registered_name": "Sample Member Rowan", "birth_recorded": "1987/03/14"},
+      {"member_number": "M-88", "registered_name": "Sample Member Ellis", "birth_recorded": "1990/11/02"}
+    ],
+    "fund_register": [
+      {"fund_number": "F-014", "member_number": "M-42", "book_balance": "3250.40", "fund_class": "ESC"},
+      {"fund_number": "F-090", "member_number": "M-88", "book_balance": "802.50", "fund_class": "OPR"},
+      {"fund_number": "F-127", "member_number": "M-88", "book_balance": "17.00", "fund_class": "X17"}
+    ],
+    "cash_journal": [
+      {"journal_reference": "J-441", "fund_number": "F-014", "posting_value": "18.25", "movement_code": "PAY_OUT"},
+      {"journal_reference": "J-452", "fund_number": "F-090", "posting_value": "95.20", "movement_code": "PAY_IN"},
+      {"journal_reference": "J-453", "fund_number": "F-127", "posting_value": "17.00", "movement_code": "PAY_IN"}
+    ]
+  }
+}

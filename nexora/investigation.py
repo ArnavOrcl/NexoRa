@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 from typing import Callable, Literal
 
 from nexora.migration import Discrepancy, Records
+from nexora.recovery import recommend_owner_correction
 
 ToolName = Literal["reconciliation", "load_report", "source_relationships"]
 
@@ -21,9 +22,16 @@ class ToolResult:
 
 
 @dataclass(frozen=True)
+class OwnerProposal:
+    account_id: str
+    customer_id: str
+
+
+@dataclass(frozen=True)
 class InvestigationSummary:
     explanation: str
     evidence_steps: tuple[int, ...]
+    owner_proposal: OwnerProposal | None = None
 
 
 Investigator = Callable[[tuple[ToolResult, ...]], ToolCall | InvestigationSummary]
@@ -34,6 +42,7 @@ class Investigation:
     explanation: str
     evidence_steps: tuple[int, ...]
     trace: tuple[ToolResult, ...]
+    owner_correction: Discrepancy | None = None
 
 
 @dataclass(frozen=True)
@@ -71,7 +80,20 @@ def investigate(tools: InvestigationTools, model: Investigator) -> Investigation
                 type(step) is not int or not 1 <= step <= len(trace) for step in decision.evidence_steps
             ):
                 raise ValueError("The model must cite evidence from this investigation")
-            return Investigation(decision.explanation, decision.evidence_steps, tuple(trace))
+            cited = [trace[step - 1] for step in decision.evidence_steps]
+            issue = recommend_owner_correction(list(tools.issues))
+            proposal = decision.owner_proposal
+            verified = None
+            if issue is not None and proposal == OwnerProposal(issue.record_id, issue.expected) and any(
+                item.call.name == "reconciliation" for item in cited
+            ) and any(
+                item.call.name == "source_relationships" and item.data.get("account") is not None
+                and item.data["account"]["id"] == proposal.account_id
+                and item.data["account"]["customer_id"] == proposal.customer_id
+                for item in cited
+            ):
+                verified = issue
+            return Investigation(decision.explanation, decision.evidence_steps, tuple(trace), verified)
 
         if not isinstance(decision, ToolCall) or len(trace) == 3:
             break

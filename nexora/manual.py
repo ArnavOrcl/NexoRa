@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 
 from nexora.mapping import validate_approved_mappings
-from nexora.migration import Account, Customer, Records, Transaction, convert_customer, convert_transaction
+from nexora.migration import Account, Customer, Records, Transaction, convert_customer, convert_transaction, money_in_minor_units
 from nexora.source import DEMO_ACCOUNT_TYPES, LegacyAccount, LegacyCustomer, LegacyRecords, LegacyTransaction
 
 
@@ -26,6 +26,7 @@ RULE_LABELS = {
     "day-first": "Read DD/MM/YYYY",
     "month-first": "Read MM/DD/YYYY",
     "scale": "Multiply by a whole number",
+    "source-balance": "Use the profile balance conversion",
     "map-codes": "Map legacy codes",
     "debit-negative": "Use source units and directions",
     "credit-negative": "Reverse the declared directions",
@@ -51,7 +52,7 @@ COLUMN_RULES = {
     "accounts": (
         ColumnRule("id", "id", ID_RULES, "Prefix, for example A-"),
         ColumnRule("customer_id", "customer_id", ID_RULES, "Use the customer ID prefix"),
-        ColumnRule("balance_paise", "balance_paise", ("copy", "scale"), "Multiplier, for example 100", "1"),
+        ColumnRule("balance_paise", "balance_paise", ("source-balance", "copy", "scale"), "Multiplier, for example 100", "1"),
         ColumnRule("type_code", "account_type", ("map-codes",), "Legacy=staging pairs"),
     ),
     "transactions": (
@@ -88,7 +89,7 @@ def compile_rule(column: ColumnRule, operation: str, setting: str, source: Legac
         for pair in setting.split(",") if setting.strip() else ():
             code, separator, target = (part.strip() for part in pair.partition("="))
             if not separator or not code or not target or code in mapping:
-                raise ValueError("Enter one account type mapping per code, for example SAV=SAVINGS, CUR=CURRENT.")
+                raise ValueError("Enter one LEGACY=TARGET mapping for each observed account code.")
             mapping[code] = target
         validate_approved_mappings(mapping, source)
         return lambda row: mapping[row.type_code]
@@ -100,16 +101,20 @@ def compile_rule(column: ColumnRule, operation: str, setting: str, source: Legac
         return lambda row: convert_transaction(
             row, direction_signs=source.direction_signs, paise_per_unit=source.paise_per_unit,
         ).amount_paise * sign
+    if operation == "source-balance":
+        return lambda row: money_in_minor_units(row.balance_paise, source.balance_minor_units_per_unit, f"Account {row.id} balance")
     if operation == "scale":
         if not re.fullmatch(r"[0-9]{1,18}", setting) or int(setting) == 0:
             raise ValueError(f"Enter a positive whole-number multiplier for {column.target}.")
         factor = int(setting)
-        return lambda row: getattr(row, column.source) * factor
+        return lambda row: money_in_minor_units(getattr(row, column.source), factor, f"Account {row.id} balance")
     if operation == "prefix":
         if not setting or len(setting) > 80:
             raise ValueError(f"Enter a prefix of 1 to 80 characters for {column.target}.")
         return lambda row: setting + getattr(row, column.source)
     if operation == "copy":
+        if column.target == "balance_paise":
+            return lambda row: money_in_minor_units(row.balance_paise, 1, f"Account {row.id} balance")
         return lambda row: getattr(row, column.source)
     transform = {"trim": str.strip, "upper": str.upper, "lower": str.lower}[operation]
     return lambda row: transform(getattr(row, column.source))

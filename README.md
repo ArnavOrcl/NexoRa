@@ -115,6 +115,10 @@ Use [the MySQL demo profile](examples/mysql-demo.json) for these schema files, o
 
 To try a different source, use [Cedar's MySQL schema](sql/mysql/cedar_schema.sql), [seed data](sql/mysql/cedar_seed.sql), and [source profile](examples/cedar-mysql.json). Cedar uses different source table and column names, `MM/DD/YYYY` birth dates, custom account types, and transaction amounts already stored in paise. Use the same Oracle staging schema for both demos.
 
+[The Harbor profile](examples/alternate-bank.json) demonstrates different product categories, euros and cents, and dates like `1991.07.18`. The Mapping Agent uses the profile's `account_type_mapping` values and optional `account_type_descriptions` as its allowed suggestions. A profile can declare a full-year date pattern such as `%Y.%m.%d` or use one of the older format labels.
+
+Declare the currency code, minor unit, and balance multiplier in `currency`. Set the transaction multiplier with `transaction.minor_units_per_source_unit`. Use integer values or quoted decimals for monetary values in JSON. NexoRA rejects values that cannot be represented exactly in the declared minor unit. The existing physical staging columns `balance_paise` and `amount_paise` retain their names for schema compatibility and hold the configured minor units. The run report records the currency and unit.
+
 To prepare live verification, install `mysql-connector-python` and `oracledb` into the project `.venv` using your approved package source. For MySQL, run the source schema and seed scripts in an approved demo database. For Oracle, add `--setup-staging` to the first run. It creates the missing tables from the bundled staging script, then the run continues into the load. The Oracle demo user needs `CREATE TABLE` and a tablespace quota for this setup step.
 
 | Connector | Local environment settings |
@@ -143,7 +147,9 @@ Select **Preview migration** to use the profile defaults, or start with **Sugges
 
 The results show the Oracle staging run ID and the staged rows read back from Oracle. The browser archives each completed Oracle run's outcome, rules, findings, and staged rows in `STAGE_RUN_REPORTS`. Use the same Oracle run ID to look up the report and its rows. Add `--source-profile examples/cedar-mysql.json --mysql-source` when a MySQL demo source is available.
 
-For the **Wrong account owner** scenario, **Approve correction and apply** shows the proposed owner change and the Oracle update statement. Approval checks that the original staging run still has exactly that discrepancy, applies a conditional update, and verifies the result. The correction and its evidence are archived in `STAGE_OWNER_CORRECTIONS` in the same transaction. Restart with `--setup-staging` to create the correction table in an existing demo schema.
+For the **Wrong account owner** scenario, start the review page with `--ai`. The Recovery Agent can propose an owner change using the reconciliation and source relationship evidence. NexoRA verifies the proposal against that evidence before it shows **Approve correction and apply**. If the agent provides no verified proposal, the run stays blocked for manual review.
+
+Approval applies a conditional update and reruns reconciliation. In SQLite mode, NexoRA reloads the saved staging snapshot and saves the corrected copy as a linked run. In Oracle mode, it checks the original staged rows and archives the correction in `STAGE_OWNER_CORRECTIONS` in the same transaction. Restart with `--setup-staging` to create the correction table in an existing demo schema.
 
 Every NexoRA Oracle table has a `LAST_UPDATED_AT` column. NexoRA stamps inserts and updates with Oracle's clock. The staging viewer displays each row's timestamp in UTC. Run `--setup-staging` to add missing timestamp columns to an existing schema. Existing rows without a recorded change time show **Unknown** until NexoRA updates them. Queries or edits made directly outside NexoRA do not update the timestamp automatically.
 

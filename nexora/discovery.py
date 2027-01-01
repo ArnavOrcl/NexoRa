@@ -5,17 +5,17 @@ from json import load
 from pathlib import Path
 
 from nexora.ollama import request_ollama
-from nexora.source import require_object
+from nexora.source import DECIMAL_TEXT, require_object
 
 TARGET_FIELDS = {
     "customers": {"id": "customer identifier", "name": "customer display name", "date_of_birth": "birth date as text"},
     "accounts": {
         "id": "account identifier", "customer_id": "linked customer identifier",
-        "balance_paise": "balance as a whole number in paise", "type_code": "legacy account type code",
+        "balance_paise": "account balance in the profile's legacy unit", "type_code": "legacy account type code",
     },
     "transactions": {
         "id": "transaction identifier", "account_id": "linked account identifier",
-        "amount": "unsigned whole-number amount in the source unit", "direction": "legacy debit or credit code",
+        "amount": "unsigned amount in the source unit", "direction": "legacy debit or credit code",
     },
 }
 
@@ -41,7 +41,8 @@ def inspect_source(path: Path) -> tuple[TableShape, ...]:
         for index, raw in enumerate(rows, 1):
             row = require_object(raw, f"{name} row {index}")
             for column, value in row.items():
-                kinds.setdefault(column, set()).add(type(value).__name__)
+                kind = "decimal_text" if isinstance(value, str) and DECIMAL_TEXT.fullmatch(value) else type(value).__name__
+                kinds.setdefault(column, set()).add(kind)
                 counts[column] = counts.get(column, 0) + 1
         for column, count in counts.items():
             if count != len(rows):
@@ -96,10 +97,10 @@ def validate_column_proposal(proposal: object, tables: dict[str, TableShape]) ->
                 continue
             if name is None or not isinstance(column, str) or column not in tables[name].column_types:
                 raise ValueError(f"The proposal references an unknown column for {entity}.{field}")
+            expected_types = {"int", "decimal_text"} if field in ("amount", "balance_paise") else {"str", "decimal_text"}
+            if not set(tables[name].column_types[column]) <= expected_types:
+                raise ValueError(f"The proposed column {name}.{column} has incompatible values for {entity}.{field}")
             if column in used_columns:
                 raise ValueError(f"The proposal uses {name}.{column} more than once for {entity}")
-            expected_type = "int" if field in ("amount", "balance_paise") else "str"
-            if tables[name].column_types[column] != (expected_type,):
-                raise ValueError(f"The proposed column {name}.{column} has incompatible values for {entity}.{field}")
             used_columns.add(column)
     return proposal

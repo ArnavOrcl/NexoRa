@@ -4,7 +4,6 @@ from dataclasses import dataclass
 
 from nexora.source import LegacyRecords
 
-ACCOUNT_TYPES = ("SAVINGS", "CURRENT")
 MAX_ACCOUNT_TYPE_LENGTH = 160
 
 
@@ -20,11 +19,11 @@ def source_account_codes(source: LegacyRecords) -> tuple[str, ...]:
 
 
 def target_account_types(source: LegacyRecords) -> tuple[str, ...]:
-    return tuple(dict.fromkeys((*ACCOUNT_TYPES, *source.account_type_mapping.values())))
+    return tuple(dict.fromkeys((*source.account_type_mapping.values(), *source.account_type_descriptions)))
 
 
 def validate_proposals(
-    payload: object, codes: tuple[str, ...], target_types: tuple[str, ...] = ACCOUNT_TYPES,
+    payload: object, codes: tuple[str, ...], target_types: tuple[str, ...],
 ) -> tuple[MappingProposal, ...]:
     if not isinstance(payload, dict) or set(payload) != {"proposals"} or not isinstance(payload["proposals"], list):
         raise ValueError("The Mapping Agent did not return a list of proposals")

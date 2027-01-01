@@ -79,7 +79,9 @@ def main() -> int:
         if args.scenario != "clean" or args.approve_retry or args.ai or args.oracle_staging:
             parser.error("--propose-mapping runs separately from the migration and recovery options")
         try:
-            proposals = propose_account_mappings(source_account_codes(source), target_account_types(source))
+            proposals = propose_account_mappings(
+                source_account_codes(source), target_account_types(source), source.account_type_descriptions,
+            )
         except (OSError, ValueError) as error:
             print(f"Mapping Agent unavailable: {error}")
             return 1

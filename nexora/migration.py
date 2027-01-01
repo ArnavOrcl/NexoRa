@@ -5,10 +5,14 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from typing import NamedTuple
 
 from nexora.mapping import validate_account_type
-from nexora.source import DATE_FORMATS, DEMO_ACCOUNT_TYPES, DEMO_DIRECTION_SIGNS, LegacyAccount, LegacyCustomer, LegacyRecords, LegacyTransaction
+from nexora.source import (
+    DECIMAL_TEXT, DEMO_ACCOUNT_TYPES, DEMO_DIRECTION_SIGNS, LegacyAccount, LegacyCustomer, LegacyRecords, LegacyTransaction,
+    legacy_date_pattern,
+)
 
 
 class Customer(NamedTuple):
@@ -32,9 +36,7 @@ class Transaction(NamedTuple):
 
 def convert_customer(source: LegacyCustomer, *, source_date_format: str) -> Customer:
     """Convert a legacy date using an explicitly supplied source convention."""
-    pattern = DATE_FORMATS.get(source_date_format)
-    if pattern is None:
-        raise ValueError(f"Unsupported legacy date format: {source_date_format!r}")
+    pattern = legacy_date_pattern(source_date_format)
     try:
         birth_date = datetime.strptime(source.date_of_birth, pattern).date()
     except ValueError as error:
@@ -46,25 +48,38 @@ def convert_customer(source: LegacyCustomer, *, source_date_format: str) -> Cust
     return Customer(source.id, source.name, birth_date.isoformat())
 
 
-def convert_account(source: LegacyAccount, *, mapping: dict[str, str] | None = None) -> Account:
+def money_in_minor_units(value: int | str, factor: int, label: str) -> int:
+    raw = str(value)
+    if not DECIMAL_TEXT.fullmatch(raw):
+        raise ValueError(f"{label} must be an exact decimal or whole number")
+    numerator, denominator = Decimal(raw).as_integer_ratio()
+    amount, remainder = divmod(numerator * factor, denominator)
+    if remainder or not -(2**63) <= amount < 2**63:
+        raise ValueError(f"{label} cannot be stored exactly as a staging integer")
+    return amount
+
+
+def convert_account(source: LegacyAccount, *, mapping: dict[str, str] | None = None, balance_factor: int = 1) -> Account:
     """Apply the approved mapping for legacy account type codes."""
     account_type = (DEMO_ACCOUNT_TYPES if mapping is None else mapping).get(source.type_code)
     if account_type is None:
         raise ValueError(f"Unknown legacy account type {source.type_code!r} for account {source.id}")
     validate_account_type(account_type)
-    return Account(source.id, source.customer_id, source.balance_paise, account_type)
+    balance = money_in_minor_units(source.balance_paise, balance_factor, f"Account {source.id} balance")
+    return Account(source.id, source.customer_id, balance, account_type)
 
 
 def convert_transaction(
     source: LegacyTransaction, *, direction_signs: dict[str, int] | None = None, paise_per_unit: int = 100
 ) -> Transaction:
-    """Convert an unsigned legacy amount to signed paise using the declared units and directions."""
-    if source.amount < 0:
+    """Convert an unsigned legacy amount to signed minor units."""
+    amount = money_in_minor_units(source.amount, paise_per_unit, f"Transaction {source.id} amount")
+    if amount < 0:
         raise ValueError("Legacy amount must be unsigned")
     signs = DEMO_DIRECTION_SIGNS if direction_signs is None else direction_signs
     if source.direction not in signs:
         raise ValueError(f"Unknown legacy direction: {source.direction}")
-    amount = source.amount * paise_per_unit * signs[source.direction]
+    amount *= signs[source.direction]
     if not -(2**63) <= amount < 2**63:
         raise ValueError(f"Transaction {source.id} exceeds the staging amount range")
     return Transaction(source.id, source.account_id, amount)
@@ -91,7 +106,10 @@ def convert_records(source: LegacyRecords, *, account_type_mapping: dict[str, st
     mapping = source.account_type_mapping if account_type_mapping is None else account_type_mapping
     return Records(
         customers=tuple(convert_customer(row, source_date_format=source.date_format) for row in source.customers),
-        accounts=tuple(convert_account(row, mapping=mapping) for row in source.accounts),
+        accounts=tuple(
+            convert_account(row, mapping=mapping, balance_factor=source.balance_minor_units_per_unit)
+            for row in source.accounts
+        ),
         transactions=tuple(
             convert_transaction(row, direction_signs=source.direction_signs, paise_per_unit=source.paise_per_unit)
             for row in source.transactions

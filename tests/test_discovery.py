@@ -15,7 +15,7 @@ class DiscoveryTests(unittest.TestCase):
 
         self.assertEqual(tables["party_master"].row_count, 2)
         self.assertEqual(tables["party_master"].column_types["birth_iso"], ("str",))
-        self.assertEqual(tables["posting_log"].column_types["amount_minor"], ("int",))
+        self.assertEqual(tables["posting_log"].column_types["amount_minor"], ("decimal_text",))
         self.assertNotIn("Sample Customer A", repr(tables))
 
     @patch("nexora.discovery.request_ollama")
@@ -29,7 +29,7 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(result["accounts"]["columns"]["customer_id"], "holder_key")
         self.assertIsNone(result["customers"]["columns"]["date_of_birth"])
         supplied_metadata = request.call_args.args[1]
-        self.assertEqual(supplied_metadata["source_tables"]["posting_log"]["amount_minor"], ("int",))
+        self.assertEqual(supplied_metadata["source_tables"]["posting_log"]["amount_minor"], ("decimal_text",))
         self.assertNotIn("Sample Customer A", repr(supplied_metadata))
 
     @patch("nexora.discovery.request_ollama")
